@@ -1,0 +1,36 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "cmux-orbit-edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-28",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ORBIT_VAULT",
+        "class_name": "OrbitEdgeVault"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["OrbitEdgeVault"]
+    }
+  ],
+  "vars": {
+    // Optional: set these when placing this Worker behind Cloudflare Access on a custom domain
+    "CF_ACCESS_TEAM_DOMAIN": "",
+    "CF_ACCESS_AUD": "",
+    // Optional sender address for transactional Email OTP (Resend or Cloudflare Email Service)
+    "EMAIL_FROM": "cmux Orbit <noreply@example.com>"
+  }
+  // Configure secrets securely via Wrangler (never commit values here):
+  //   wrangler secret put ALLOWED_EMAILS
+  //   wrangler secret put MAC_SYNC_SECRET
+  //   wrangler secret put SESSION_SIGNING_SECRET
+  //   wrangler secret put RESEND_API_KEY
+}

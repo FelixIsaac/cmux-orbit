@@ -1,0 +1,548 @@
+#!/usr/bin/env bun
+import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import * as readline from "node:readline/promises";
+import { resolveCmuxSocketPath } from "../src/server/cmuxSocket";
+import {
+  buildTunnelSpawnSpec,
+  detectCloudflaredBinary,
+  loadCloudflareConfig,
+  saveCloudflareConfig,
+  type CloudflareMode,
+} from "../src/server/cloudflareTunnel";
+import { getOrCreateOrbitAuthToken } from "../src/server/index";
+import { MEDIA_DIR } from "../src/server/workspaceInspector";
+import { computeKeyId, generateMasterKey, getOrCreateLocalE2eeKey } from "../src/shared/e2ee";
+
+const args = process.argv.slice(2);
+const subcmd = args[0] || "start";
+const portIdx = args.indexOf("--port");
+const port =
+  portIdx !== -1 && args[portIdx + 1]
+    ? Number(args[portIdx + 1])
+    : Number(process.env.PORT || 4400);
+
+const LAUNCHD_LABEL = "dev.cmux.orbit";
+const TUNNEL_LAUNCHD_LABEL = "dev.cmux.orbit.tunnel";
+
+function resolveStableBunPath(): string {
+  const brewOptBun = "/opt/homebrew/opt/bun/bin/bun";
+  if (existsSync(brewOptBun)) return brewOptBun;
+
+  const intelBrewOptBun = "/usr/local/opt/bun/bin/bun";
+  if (existsSync(intelBrewOptBun)) return intelBrewOptBun;
+
+  try {
+    const brewRes = Bun.spawnSync(["brew", "--prefix", "bun"]);
+    if (brewRes.exitCode === 0) {
+      const prefix = brewRes.stdout.toString().trim();
+      const p = join(prefix, "bin/bun");
+      if (existsSync(p)) return p;
+    }
+  } catch {}
+
+  if (existsSync("/opt/homebrew/bin/bun")) return "/opt/homebrew/bin/bun";
+  if (existsSync("/usr/local/bin/bun")) return "/usr/local/bin/bun";
+
+  return process.execPath;
+}
+
+if (subcmd === "cloudflare" && args[1] === "setup") {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    console.log("✦ cmux-orbit Cloudflare Zero-Trust & E2EE Setup Wizard\n");
+    console.log("This wizard writes your local configuration (~/.local/state/cmux-orbit/cloudflare.json)");
+    console.log("with 0600 permissions. It does NOT modify your live Cloudflare account.\n");
+
+    const cur = loadCloudflareConfig();
+    const modeAnswer = (
+      await rl.question(
+        `Connection mode [named / quick / edge / disabled] (current: ${cur.mode}): `
+      )
+    )
+      .trim()
+      .toLowerCase();
+    const mode: CloudflareMode =
+      modeAnswer === "named" || modeAnswer === "quick" || modeAnswer === "edge" || modeAnswer === "disabled"
+        ? modeAnswer
+        : cur.mode || "named";
+
+    let publicHostname = cur.publicHostname;
+    let tunnelToken = cur.tunnelToken;
+    let accessTeamDomain = cur.accessTeamDomain;
+    let accessAud = cur.accessAud;
+    let allowedEmails = cur.allowedEmails;
+    let edgeUrl = cur.edgeUrl;
+    let edgeMacSecret = cur.edgeMacSecret;
+
+    if (mode === "named") {
+      const hostIn = (
+        await rl.question(`Public Tunnel Hostname (e.g. orbit.yourdomain.com) [${publicHostname || ""}]: `)
+      ).trim();
+      if (hostIn) publicHostname = hostIn;
+
+      const tokIn = (
+        await rl.question(
+          `Cloudflare Tunnel Token (stored locally with 0600 perms) [${tunnelToken ? "keep existing" : "optional"}]: `
+        )
+      ).trim();
+      if (tokIn) tunnelToken = tokIn;
+
+      const teamIn = (
+        await rl.question(
+          `Cloudflare Access Team Domain (e.g. yourteam.cloudflareaccess.com) [${accessTeamDomain || ""}]: `
+        )
+      ).trim();
+      if (teamIn) accessTeamDomain = teamIn;
+
+      const audIn = (
+        await rl.question(`Cloudflare Access Application AUD Tag [${accessAud || ""}]: `)
+      ).trim();
+      if (audIn) accessAud = audIn;
+
+      const emailsIn = (
+        await rl.question(
+          `Allowed Email(s) (comma-separated, e.g. you@example.com) [${allowedEmails?.join(", ") || ""}]: `
+        )
+      ).trim();
+      if (emailsIn) {
+        allowedEmails = emailsIn
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean);
+      }
+    }
+
+    const wantEdge = (
+      await rl.question(
+        `Configure Cloudflare Edge Worker (offline encrypted vault + *.workers.dev relay)? [y/N]: `
+      )
+    )
+      .trim()
+      .toLowerCase();
+    if (wantEdge === "y" || wantEdge === "yes" || mode === "edge") {
+      const edgeIn = (
+        await rl.question(`Edge Worker URL (e.g. https://cmux-orbit-edge.<user>.workers.dev) [${edgeUrl || ""}]: `)
+      ).trim();
+      if (edgeIn) edgeUrl = edgeIn;
+
+      const secIn = (
+        await rl.question(
+          `Edge MAC_SYNC_SECRET (leave blank to ${edgeMacSecret ? "keep existing" : "auto-generate"}): `
+        )
+      ).trim();
+      if (secIn) {
+        edgeMacSecret = secIn;
+      } else if (!edgeMacSecret) {
+        edgeMacSecret = generateMasterKey();
+        console.log(`\nGenerated MAC_SYNC_SECRET (run 'wrangler secret put MAC_SYNC_SECRET' in edge/):`);
+        console.log(`  ${edgeMacSecret}\n`);
+      }
+    }
+
+    const savedPath = saveCloudflareConfig({
+      mode,
+      publicHostname,
+      tunnelToken,
+      accessTeamDomain,
+      accessAud,
+      allowedEmails,
+      edgeUrl,
+      edgeMacSecret,
+    });
+    const e2eeKey = getOrCreateLocalE2eeKey();
+    const kid = await computeKeyId(e2eeKey);
+
+    console.log(`\n✓ Saved Cloudflare config to ${savedPath} (mode 0600)`);
+    console.log(`✓ E2EE AES-256-GCM master key ready (fingerprint: ${kid})`);
+    console.log(`\nNext steps:`);
+    if (mode === "named") {
+      console.log(`  1. In Cloudflare Zero Trust, point your tunnel to http://127.0.0.1:${port}`);
+      console.log(`  2. Protect that hostname with Cloudflare Access (Email OTP policy)`);
+      console.log(`  3. Run: ./bin/cmux-orbit install-service`);
+      console.log(`  4. Run: ./bin/cmux-orbit tunnel`);
+    } else if (mode === "quick") {
+      console.log(`  1. Run: ./bin/cmux-orbit tunnel --quick`);
+      console.log(`  2. Run: ./bin/cmux-orbit pair`);
+    } else if (mode === "edge") {
+      console.log(`  1. Deploy edge/: cd edge && bun install && npx wrangler deploy`);
+      console.log(`  2. Run: ./bin/cmux-orbit install-service`);
+      console.log(`  3. Run: ./bin/cmux-orbit pair`);
+    }
+  } finally {
+    rl.close();
+  }
+  process.exit(0);
+}
+
+if (subcmd === "tunnel") {
+  const isQuick = args.includes("--quick");
+  const cloudflared = detectCloudflaredBinary();
+  if (!cloudflared) {
+    console.error("✕ cloudflared binary not found. Install it with: brew install cloudflared");
+    process.exit(1);
+  }
+  const cfg = loadCloudflareConfig();
+  const spec = buildTunnelSpawnSpec(port, cfg, isQuick);
+  console.log(`✦ Starting Cloudflare ${spec.mode} tunnel -> http://127.0.0.1:${port}`);
+  if (cfg.publicHostname && spec.mode === "named") {
+    console.log(`  Public URL : https://${cfg.publicHostname}`);
+  }
+  const proc = Bun.spawn([cloudflared, ...spec.args], {
+    env: { ...process.env, ...spec.env },
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  const code = await proc.exited;
+  process.exit(code);
+}
+
+if (subcmd === "pair") {
+  const token = getOrCreateOrbitAuthToken();
+  const e2eeKey = getOrCreateLocalE2eeKey();
+  const kid = await computeKeyId(e2eeKey);
+  const cfg = loadCloudflareConfig();
+
+  let baseUrl = `http://127.0.0.1:${port}`;
+  if (cfg.publicHostname) {
+    baseUrl = `https://${cfg.publicHostname}`;
+  } else if (cfg.edgeUrl) {
+    baseUrl = cfg.edgeUrl.replace(/\/+$/, "");
+  }
+
+  let pairPath = "/";
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/auth/pair-code`, {
+      method: "POST",
+      headers: {
+        "x-orbit-token": token,
+        "x-orbit-request": "1",
+      },
+      signal: AbortSignal.timeout(2500),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as { code?: string };
+      if (json.code) {
+        pairPath = `/pair?code=${encodeURIComponent(json.code)}`;
+      }
+    }
+  } catch {}
+
+  console.log("✦ cmux-orbit Device Pairing");
+  console.log(`  E2EE Fingerprint : ${kid} (AES-256-GCM + HKDF-SHA256)`);
+  console.log(`  Pairing URL      : ${baseUrl}${pairPath}#e2ee=${e2eeKey}`);
+  console.log("  Note: The #e2ee= key stays in the URL hash fragment and is never sent to servers.");
+  process.exit(0);
+}
+
+if (subcmd === "status") {
+  const sock = resolveCmuxSocketPath();
+  const token = getOrCreateOrbitAuthToken();
+  const cfg = loadCloudflareConfig();
+  const kid = await computeKeyId(getOrCreateLocalE2eeKey()).catch(() => "uninitialized");
+
+  console.log("✦ cmux-orbit status");
+  console.log(`  cmux.sock  : ${sock} (${existsSync(sock) ? "✓ connected" : "✕ missing"})`);
+  console.log(`  Local URL  : http://127.0.0.1:${port} (loopback only)`);
+  console.log(`  Cloudflare : ${cfg.mode}${cfg.publicHostname ? ` (https://${cfg.publicHostname})` : ""}`);
+  if (cfg.edgeUrl) {
+    console.log(`  Edge Vault : ${cfg.edgeUrl}`);
+  }
+  console.log(`  E2EE KeyID : ${kid}`);
+  console.log("  Pair Phone : ./bin/cmux-orbit pair");
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/dashboard`, {
+      headers: { Connection: "close", "x-orbit-token": token },
+    });
+    const body = (await res.json()) as any;
+    const snap = body.data;
+    console.log(`  Daemon     : ✓ running on port ${port}`);
+    console.log(
+      `  Live State : ${snap.totalWorkspaces} workspaces, ${snap.totalSurfaces} surfaces (${snap.needsInputCount} needs input, ${snap.runningCount} running)`
+    );
+  } catch (err: any) {
+    console.log(`  Daemon     : ✕ not reachable on port ${port} (${err?.message})`);
+  }
+  process.exit(0);
+}
+
+if (subcmd === "open") {
+  const url = `http://127.0.0.1:${port}/`;
+  console.log(`Opening ${url} in default browser...`);
+  Bun.spawn(["open", url]);
+  process.exit(0);
+}
+
+if (subcmd === "logs") {
+  const logDir = join(homedir(), ".local/state/cmux-orbit");
+  const outFile = join(logDir, "orbit.out.log");
+  const errFile = join(logDir, "orbit.err.log");
+  const isFollow = args.includes("-f") || args.includes("--follow");
+
+  if (!existsSync(outFile)) {
+    console.log(`No logs found at ${outFile}`);
+    process.exit(0);
+  }
+
+  if (isFollow) {
+    console.log(`✦ Streaming live logs from ${outFile} (Ctrl-C to stop)...`);
+    const proc = Bun.spawn(["tail", "-f", "-n", "50", outFile], {
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    await proc.exited;
+  } else {
+    const lines = args[1] && !args[1].startsWith("-") ? args[1] : "50";
+    console.log(`✦ Last ${lines} lines of ${outFile}:`);
+    const proc = Bun.spawn(["tail", "-n", lines, outFile], {
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    await proc.exited;
+
+    if (existsSync(errFile) && statSync(errFile).size > 0) {
+      console.log(`\n✦ Recent errors from ${errFile}:`);
+      const errProc = Bun.spawn(["tail", "-n", "20", errFile], {
+        stdout: "inherit",
+        stderr: "inherit",
+      });
+      await errProc.exited;
+    }
+  }
+  process.exit(0);
+}
+
+if (subcmd === "restart") {
+  console.log("Restarting cmux-orbit service...");
+  const uid = Bun.spawnSync(["id", "-u"]).stdout.toString().trim();
+  const kickRes = Bun.spawnSync(["launchctl", "kickstart", "-k", `gui/${uid}/${LAUNCHD_LABEL}`]);
+
+  if (kickRes.exitCode === 0) {
+    console.log(`✓ Successfully restarted ${LAUNCHD_LABEL}`);
+  } else {
+    const plistPath = join(homedir(), `Library/LaunchAgents/${LAUNCHD_LABEL}.plist`);
+    if (existsSync(plistPath)) {
+      Bun.spawnSync(["launchctl", "unload", plistPath]);
+      Bun.spawnSync(["launchctl", "load", "-w", plistPath]);
+      console.log("✓ Reloaded service via plist load");
+    } else {
+      console.log("✕ Service not installed. Run: ./bin/cmux-orbit install-service");
+    }
+  }
+  process.exit(0);
+}
+
+if (subcmd === "doctor") {
+  console.log("✦ cmux-orbit System & Security Diagnostics\n");
+
+  console.log("[1] Runtime");
+  const stableBun = resolveStableBunPath();
+  console.log(`    Bun Version   : ${Bun.version} (${process.execPath})`);
+  console.log(`    Stable Bun    : ${stableBun}`);
+  console.log(`    Platform      : ${process.platform} (${process.arch})`);
+
+  console.log("\n[2] cmux Connection");
+  const sock = resolveCmuxSocketPath();
+  const sockExists = existsSync(sock);
+  console.log(`    Socket Path   : ${sock}`);
+  console.log(`    Socket Exists : ${sockExists ? "✓ Yes" : "✕ Not found (Is cmux running?)"}`);
+
+  console.log("\n[3] Cloudflare Zero-Trust & E2EE");
+  const cfCfg = loadCloudflareConfig();
+  const cfBin = detectCloudflaredBinary();
+  const kid = await computeKeyId(getOrCreateLocalE2eeKey()).catch(() => "error");
+  console.log(`    cloudflared   : ${cfBin ? `✓ ${cfBin}` : "Not installed (brew install cloudflared)"}`);
+  console.log(`    CF Mode       : ${cfCfg.mode}`);
+  console.log(`    Hostname      : ${cfCfg.publicHostname || "(not set — run ./bin/cmux-orbit cloudflare setup)"}`);
+  console.log(`    Access Domain : ${cfCfg.accessTeamDomain || "(not set)"}`);
+  console.log(`    Allowed Emails: ${cfCfg.allowedEmails?.length ? cfCfg.allowedEmails.join(", ") : "(not set)"}`);
+  console.log(`    Edge Vault    : ${cfCfg.edgeUrl || "(not configured)"}`);
+  console.log(`    E2EE KeyID    : ${kid} (AES-256-GCM + HKDF-SHA256)`);
+  console.log(`    Bind Host     : 127.0.0.1:${port} (Loopback only; LAN access disabled)`);
+
+  console.log("\n[4] Service Health");
+  const plistPath = join(homedir(), `Library/LaunchAgents/${LAUNCHD_LABEL}.plist`);
+  console.log(`    LaunchAgent   : ${existsSync(plistPath) ? `✓ Installed (${LAUNCHD_LABEL})` : "✕ Not installed"}`);
+
+  try {
+    const token = getOrCreateOrbitAuthToken();
+    const res = await fetch(`http://127.0.0.1:${port}/api/health`, {
+      headers: { Connection: "close", "x-orbit-token": token },
+      signal: AbortSignal.timeout(2000),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as any;
+      console.log(`    HTTP API      : ✓ Responding 200 OK (Version: ${data.version || "1.0.0"})`);
+      console.log(`    cmux Synced   : ${data.cmuxConnected ? "✓ Connected" : "✕ Disconnected"}`);
+    } else {
+      console.log(`    HTTP API      : ✕ HTTP ${res.status}`);
+    }
+  } catch (e: any) {
+    console.log(`    HTTP API      : ✕ Unreachable on port ${port} (${e.message})`);
+  }
+
+  console.log("\n[5] Media Storage");
+  if (existsSync(MEDIA_DIR)) {
+    const files = readdirSync(MEDIA_DIR);
+    let totalBytes = 0;
+    for (const file of files) {
+      try {
+        totalBytes += statSync(join(MEDIA_DIR, file)).size;
+      } catch {}
+    }
+    const mb = (totalBytes / (1024 * 1024)).toFixed(2);
+    console.log(`    Media Cache   : ${files.length} items (${mb} MB in ${MEDIA_DIR})`);
+  } else {
+    console.log(`    Media Cache   : Directory empty (${MEDIA_DIR})`);
+  }
+
+  console.log("\n[6] Native Companion Apps");
+  const macBin = join(resolve(import.meta.dir, ".."), "native/.build/out/Products/Debug/cmux-orbit-mac");
+  console.log(`    macOS Binary  : ${existsSync(macBin) ? "✓ Built" : "Not built yet (Run: cd native && swift build)"}`);
+
+  console.log("\n✓ Diagnostic complete.");
+  process.exit(0);
+}
+
+if (subcmd === "clean-media") {
+  if (!existsSync(MEDIA_DIR)) {
+    console.log("No media directory found.");
+    process.exit(0);
+  }
+  const files = readdirSync(MEDIA_DIR);
+  const now = Date.now();
+  const maxAgeMs = 24 * 60 * 60 * 1000;
+  let deletedCount = 0;
+
+  for (const file of files) {
+    const filePath = join(MEDIA_DIR, file);
+    try {
+      const s = statSync(filePath);
+      if (now - s.mtimeMs > maxAgeMs) {
+        unlinkSync(filePath);
+        deletedCount++;
+      }
+    } catch {}
+  }
+  console.log(`✓ Cleaned ${deletedCount} temporary media files older than 24h.`);
+  process.exit(0);
+}
+
+if (subcmd === "install-service") {
+  const home = homedir();
+  const launchAgentsDir = join(home, "Library/LaunchAgents");
+  mkdirSync(launchAgentsDir, { recursive: true });
+  const plistPath = join(launchAgentsDir, `${LAUNCHD_LABEL}.plist`);
+  const repoRoot = resolve(import.meta.dir, "..");
+  const bunPath = resolveStableBunPath();
+  const logDir = join(home, ".local/state/cmux-orbit");
+  mkdirSync(logDir, { recursive: true, mode: 0o700 });
+
+  const plistContent = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${bunPath}</string>
+    <string>run</string>
+    <string>${join(repoRoot, "src/server/index.ts")}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${repoRoot}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PORT</key>
+    <string>${port}</string>
+    <key>ORBIT_HOST</key>
+    <string>127.0.0.1</string>
+    <key>ORBIT_REQUIRE_AUTH</key>
+    <string>1</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${join(logDir, "orbit.out.log")}</string>
+  <key>StandardErrorPath</key>
+  <string>${join(logDir, "orbit.err.log")}</string>
+</dict>
+</plist>
+`;
+  writeFileSync(plistPath, plistContent, { encoding: "utf8", mode: 0o600 });
+  const uid = Bun.spawnSync(["id", "-u"]).stdout.toString().trim();
+  Bun.spawnSync(["launchctl", "bootout", `gui/${uid}/${LAUNCHD_LABEL}`]);
+  const loadRes = Bun.spawnSync(["launchctl", "bootstrap", `gui/${uid}`, plistPath]);
+  console.log(`✓ Installed & started launchd service: ${plistPath} (bin: ${bunPath}, exit=${loadRes.exitCode})`);
+  console.log(`  Local URL : http://127.0.0.1:${port} (loopback only)`);
+
+  const cfg = loadCloudflareConfig();
+  if (cfg.mode === "named" && cfg.tunnelToken && detectCloudflaredBinary()) {
+    const tunnelPlist = join(launchAgentsDir, `${TUNNEL_LAUNCHD_LABEL}.plist`);
+    const tunnelPlistContent = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${TUNNEL_LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${bunPath}</string>
+    <string>run</string>
+    <string>${join(repoRoot, "bin/cmux-orbit")}</string>
+    <string>tunnel</string>
+    <string>--port</string>
+    <string>${port}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${repoRoot}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${join(logDir, "tunnel.out.log")}</string>
+  <key>StandardErrorPath</key>
+  <string>${join(logDir, "tunnel.err.log")}</string>
+</dict>
+</plist>
+`;
+    writeFileSync(tunnelPlist, tunnelPlistContent, { encoding: "utf8", mode: 0o600 });
+    try {
+      chmodSync(tunnelPlist, 0o600);
+    } catch {}
+    Bun.spawnSync(["launchctl", "bootout", `gui/${uid}/${TUNNEL_LAUNCHD_LABEL}`]);
+    Bun.spawnSync(["launchctl", "bootstrap", `gui/${uid}`, tunnelPlist]);
+    console.log(`✓ Installed & started Cloudflare Tunnel service: ${tunnelPlist}`);
+  }
+  process.exit(0);
+}
+
+if (subcmd === "uninstall-service") {
+  const uid = Bun.spawnSync(["id", "-u"]).stdout.toString().trim();
+  for (const label of [LAUNCHD_LABEL, TUNNEL_LAUNCHD_LABEL]) {
+    const plistPath = join(homedir(), `Library/LaunchAgents/${label}.plist`);
+    Bun.spawnSync(["launchctl", "bootout", `gui/${uid}/${label}`]);
+    if (existsSync(plistPath)) {
+      unlinkSync(plistPath);
+      console.log(`✓ Removed launchd service: ${plistPath}`);
+    }
+  }
+  process.exit(0);
+}
+
+// Default: start server
+const { startOrbitServer } = await import("../src/server/index");
+const cfCfg = loadCloudflareConfig();
+const { server } = startOrbitServer(port);
+console.log(`✦ cmux-orbit running on http://${server.hostname}:${server.port} (loopback only)`);
+if (cfCfg.publicHostname) {
+  console.log(`  ☁ Cloudflare Tunnel URL: https://${cfCfg.publicHostname}`);
+}
