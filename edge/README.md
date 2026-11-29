@@ -14,13 +14,17 @@
 cd edge
 bun install
 
-# 1. Configure your secrets (never stored in wrangler.jsonc)
+# 1. Enable Cloudflare Email Service on your domain (zero third-party API keys needed)
+npx wrangler email sending enable yourdomain.com
+
+# 2. Deploy Worker + Durable Object
+npx wrangler deploy
+
+# 3. Configure your secrets (never stored in wrangler.jsonc)
+npx wrangler secret put ALLOWED_EMAILS
+npx wrangler secret put EMAIL_FROM              # e.g. "cmux Orbit <orbit@yourdomain.com>"
 npx wrangler secret put MAC_SYNC_SECRET
 npx wrangler secret put SESSION_SIGNING_SECRET
-npx wrangler secret put RESEND_API_KEY   # Optional if using Cloudflare Access Email OTP
-
-# 2. Set ALLOWED_EMAILS in wrangler.jsonc (or via dashboard) and deploy
-npx wrangler deploy
 ```
 
 Then run `./bin/cmux-orbit cloudflare setup` on your Mac to link your Edge Worker URL and `MAC_SYNC_SECRET`.
