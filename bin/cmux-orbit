@@ -203,6 +203,7 @@ if (subcmd === "pair") {
   const e2eeKey = getOrCreateLocalE2eeKey();
   const kid = await computeKeyId(e2eeKey);
   const cfg = loadCloudflareConfig();
+  const hasCloudflareAccess = Boolean(cfg.publicHostname && cfg.accessTeamDomain && cfg.accessAud);
 
   let baseUrl = `http://127.0.0.1:${port}`;
   if (cfg.publicHostname) {
@@ -212,26 +213,31 @@ if (subcmd === "pair") {
   }
 
   let pairPath = "/";
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/api/auth/pair-code`, {
-      method: "POST",
-      headers: {
-        "x-orbit-token": token,
-        "x-orbit-request": "1",
-      },
-      signal: AbortSignal.timeout(2500),
-    });
-    if (res.ok) {
-      const json = (await res.json()) as { code?: string };
-      if (json.code) {
-        pairPath = `/pair?code=${encodeURIComponent(json.code)}`;
+  if (!hasCloudflareAccess) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/auth/pair-code`, {
+        method: "POST",
+        headers: {
+          "x-orbit-token": token,
+          "x-orbit-request": "1",
+        },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as { code?: string };
+        if (json.code) {
+          pairPath = `/pair?code=${encodeURIComponent(json.code)}`;
+        }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   console.log("✦ cmux-orbit Device Pairing");
   console.log(`  E2EE Fingerprint : ${kid} (AES-256-GCM + HKDF-SHA256)`);
   console.log(`  Pairing URL      : ${baseUrl}${pairPath}#e2ee=${e2eeKey}`);
+  if (hasCloudflareAccess) {
+    console.log("  Auth Gate        : Cloudflare Access (email OTP handles authentication).");
+  }
   console.log("  Note: The #e2ee= key stays in the URL hash fragment and is never sent to servers.");
   process.exit(0);
 }
@@ -430,6 +436,17 @@ if (subcmd === "clean-media") {
   process.exit(0);
 }
 
+function bootstrapLaunchAgent(uid: string, label: string, plistPath: string): number {
+  Bun.spawnSync(["launchctl", "bootout", `gui/${uid}/${label}`]);
+  Bun.sleepSync(350);
+  let loadRes = Bun.spawnSync(["launchctl", "bootstrap", `gui/${uid}`, plistPath]);
+  if (loadRes.exitCode !== 0) {
+    Bun.sleepSync(650);
+    loadRes = Bun.spawnSync(["launchctl", "bootstrap", `gui/${uid}`, plistPath]);
+  }
+  return loadRes.exitCode;
+}
+
 if (subcmd === "install-service") {
   const home = homedir();
   const launchAgentsDir = join(home, "Library/LaunchAgents");
@@ -478,9 +495,8 @@ if (subcmd === "install-service") {
 `;
   writeFileSync(plistPath, plistContent, { encoding: "utf8", mode: 0o600 });
   const uid = Bun.spawnSync(["id", "-u"]).stdout.toString().trim();
-  Bun.spawnSync(["launchctl", "bootout", `gui/${uid}/${LAUNCHD_LABEL}`]);
-  const loadRes = Bun.spawnSync(["launchctl", "bootstrap", `gui/${uid}`, plistPath]);
-  console.log(`✓ Installed & started launchd service: ${plistPath} (bin: ${bunPath}, exit=${loadRes.exitCode})`);
+  const exitCode = bootstrapLaunchAgent(uid, LAUNCHD_LABEL, plistPath);
+  console.log(`✓ Installed & started launchd service: ${plistPath} (bin: ${bunPath}, exit=${exitCode})`);
   console.log(`  Local URL : http://127.0.0.1:${port} (loopback only)`);
 
   const cfg = loadCloudflareConfig();
@@ -518,9 +534,8 @@ if (subcmd === "install-service") {
     try {
       chmodSync(tunnelPlist, 0o600);
     } catch {}
-    Bun.spawnSync(["launchctl", "bootout", `gui/${uid}/${TUNNEL_LAUNCHD_LABEL}`]);
-    Bun.spawnSync(["launchctl", "bootstrap", `gui/${uid}`, tunnelPlist]);
-    console.log(`✓ Installed & started Cloudflare Tunnel service: ${tunnelPlist}`);
+    const tunnelExit = bootstrapLaunchAgent(uid, TUNNEL_LAUNCHD_LABEL, tunnelPlist);
+    console.log(`✓ Installed & started Cloudflare Tunnel service: ${tunnelPlist} (exit=${tunnelExit})`);
   }
   process.exit(0);
 }

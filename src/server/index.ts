@@ -777,15 +777,29 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
 
       if (pathname === "/pair" && req.method === "GET") {
         const code = url.searchParams.get("code");
-        if (!consumePairingCode(code)) {
-          return withSecurityHeaders(
-            new Response(renderAuthHtml("Pairing code is invalid or expired."), {
-              status: 401,
-              headers: { "Content-Type": "text/html; charset=utf-8" },
-            }),
-            undefined,
-            isHttps
-          );
+        const codeValid = consumePairingCode(code);
+        if (!codeValid) {
+          const existingAuth = await verifyRequestAuthAsync(req, srv.requestIP(req)?.address);
+          if (!existingAuth.ok) {
+            if (existingAuth.forbidden) {
+              return withSecurityHeaders(
+                new Response(existingAuth.error || "Forbidden: Not permitted on this Orbit instance.", {
+                  status: 403,
+                  headers: { "Content-Type": "text/plain; charset=utf-8" },
+                }),
+                undefined,
+                isHttps
+              );
+            }
+            return withSecurityHeaders(
+              new Response(renderAuthHtml("Pairing code is invalid or expired."), {
+                status: 401,
+                headers: { "Content-Type": "text/html; charset=utf-8" },
+              }),
+              undefined,
+              isHttps
+            );
+          }
         }
         const cookie = buildAuthCookie(getOrCreateOrbitAuthToken(), isHttps);
         return withSecurityHeaders(

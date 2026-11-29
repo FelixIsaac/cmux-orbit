@@ -7,6 +7,7 @@ import {
   clearJwksCacheForTests,
   verifyCloudflareAccessJwt,
   type CloudflareAccessConfig,
+  type JwkKey,
 } from "../src/server/cloudflareAccess";
 import {
   consumePairingCode,
@@ -353,6 +354,83 @@ describe("Security & Privacy Hardening", () => {
       expect(travRes.status).toBe(403);
     } finally {
       instance.stop();
+    }
+  });
+
+  test("GET /pair?code=expired succeeds when Cloudflare Access JWT is valid and rejects unauthenticated requests", async () => {
+    clearJwksCacheForTests();
+    const kp = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"]
+    );
+    const pubJwk = (await crypto.subtle.exportKey("jwk", kp.publicKey)) as JwkKey;
+    pubJwk.kid = "pair-key-1";
+    pubJwk.alg = "RS256";
+
+    const origFetch = globalThis.fetch;
+    const prevTeam = process.env.ORBIT_CF_ACCESS_TEAM_DOMAIN;
+    const prevAud = process.env.ORBIT_CF_ACCESS_AUD;
+    const prevEmails = process.env.ORBIT_ALLOWED_EMAILS;
+
+    process.env.ORBIT_CF_ACCESS_TEAM_DOMAIN = "example-team.cloudflareaccess.com";
+    process.env.ORBIT_CF_ACCESS_AUD = "pair-aud-123";
+    process.env.ORBIT_ALLOWED_EMAILS = "owner@example.com";
+
+    (globalThis as any).fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://example-team.cloudflareaccess.com/cdn-cgi/access/certs") {
+        return Response.json({ keys: [pubJwk] });
+      }
+      return origFetch(input, init);
+    };
+
+    const instance = startOrbitServer(0);
+    const baseUrl = `http://127.0.0.1:${instance.server.port}`;
+    try {
+      const unauthRes = await origFetch(`${baseUrl}/pair?code=expired`, {
+        redirect: "manual",
+        headers: { "cf-ray": "8c00000000000002-SIN" },
+      });
+      expect(unauthRes.status).toBe(401);
+
+      const now = Math.floor(Date.now() / 1000);
+      const validJwt = await signRs256Jwt(
+        kp.privateKey,
+        { alg: "RS256", kid: "pair-key-1", typ: "JWT" },
+        {
+          iss: "https://example-team.cloudflareaccess.com",
+          aud: ["pair-aud-123"],
+          exp: now + 300,
+          email: "owner@example.com",
+        }
+      );
+
+      const cfRes = await origFetch(`${baseUrl}/pair?code=expired`, {
+        redirect: "manual",
+        headers: {
+          "cf-ray": "8c00000000000001-SIN",
+          "cf-access-jwt-assertion": validJwt,
+        },
+      });
+      expect(cfRes.status).toBe(302);
+      expect(cfRes.headers.get("location")).toBe("/");
+      expect(cfRes.headers.get("set-cookie")).toContain("orbit_auth=");
+    } finally {
+      instance.stop();
+      globalThis.fetch = origFetch;
+      if (prevTeam === undefined) delete process.env.ORBIT_CF_ACCESS_TEAM_DOMAIN;
+      else process.env.ORBIT_CF_ACCESS_TEAM_DOMAIN = prevTeam;
+      if (prevAud === undefined) delete process.env.ORBIT_CF_ACCESS_AUD;
+      else process.env.ORBIT_CF_ACCESS_AUD = prevAud;
+      if (prevEmails === undefined) delete process.env.ORBIT_ALLOWED_EMAILS;
+      else process.env.ORBIT_ALLOWED_EMAILS = prevEmails;
+      clearJwksCacheForTests();
     }
   });
 
