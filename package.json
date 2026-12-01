@@ -10,6 +10,7 @@
     "start": "bun run src/server/index.ts",
     "dev": "bun --watch run src/server/index.ts",
     "test": "bun test",
+    "test:e2e": "bun test test/e2e-ux.test.ts",
     "typecheck": "tsc --noEmit",
     "build:native": "cd native && swift build",
     "doctor": "bun ./bin/cmux-orbit doctor",

@@ -27,6 +27,21 @@ export async function getAuthStatus() {
   return apiGet("/api/auth/status");
 }
 
+export async function ensureCookieSession() {
+  if (!authToken) return false;
+  try {
+    const res = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: buildHeaders({ "Content-Type": "application/json" }),
+      credentials: "same-origin",
+      body: JSON.stringify({ token: authToken }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function logoutOrbit() {
   try {
     localStorage.removeItem("orbit_auth_token");
@@ -113,6 +128,11 @@ export class OrbitSocket {
     this.reconnectDelay = 1000;
     this.currentWatch = null;
     this.closed = false;
+    this.lastMessageAt = 0;
+  }
+
+  isOpen() {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
   }
 
   connect() {
@@ -140,6 +160,7 @@ export class OrbitSocket {
     });
 
     this.ws.addEventListener("message", (evt) => {
+      this.lastMessageAt = Date.now();
       try {
         const msg = JSON.parse(evt.data);
         if (msg.type === "pong") {

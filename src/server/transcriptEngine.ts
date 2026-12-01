@@ -358,10 +358,15 @@ interface TranscriptCacheEntry {
 
 const transcriptParseCache = new Map<string, TranscriptCacheEntry>();
 
+export function clearTranscriptCacheForTests(): void {
+  transcriptParseCache.clear();
+  transcriptPathCache.clear();
+}
+
 /**
  * Reads the last `maxBytes` of a file and returns complete JSONL lines.
  */
-function readTailLines(filePath: string, maxBytes = 600 * 1024): string[] {
+function readTailLines(filePath: string, maxBytes = 1536 * 1024): string[] {
   try {
     const st = statSync(filePath);
     if (st.size <= maxBytes) {

@@ -224,15 +224,18 @@ export class CmuxEventStream {
           }
         },
         error: () => {
+          if (!this.running) return;
           setCmuxConnected(false);
           this.scheduleReconnect();
         },
         close: () => {
+          if (!this.running) return;
           setCmuxConnected(false);
           this.scheduleReconnect();
         },
       },
     }).catch(() => {
+      if (!this.running) return;
       setCmuxConnected(false);
       this.scheduleReconnect();
     });

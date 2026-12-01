@@ -1,4 +1,4 @@
-import { apiAction, apiGet, getAuthStatus, initAuthFromUrl, logoutOrbit, OrbitSocket, uploadFile } from "./api.js";
+import { apiAction, apiGet, ensureCookieSession, getAuthStatus, initAuthFromUrl, logoutOrbit, OrbitSocket, uploadFile } from "./api.js";
 import { icon, providerAbbr, providerLabel } from "./icons.js";
 import { escapeHtml, extractHeadings, formatRelativeTime, renderMarkdown, shortPath } from "./markdown.js";
 import { TerminalController } from "./terminal.js";
@@ -38,9 +38,22 @@ const state = {
   messageLimit: 40,
   lastStreamSig: "",
   lastFeedSig: "",
+  lastSidebarSig: "",
+  lastHeaderSig: "",
+  lastConnBannerSig: "",
   openDisclosures: new Set(),
   closedDisclosures: new Set(),
+  userChosenModeForSurface: new Set(),
   pendingTurn: null, // { surfaceId, text, sentAt, baselineCount, baselineLastUserText, justSent }
+  streamPinnedToBottom: true,
+  programmaticScroll: false,
+  programmaticScrollTop: null,
+  lastWsSurfacePushAt: 0,
+  bootedAt: Date.now(),
+  surfaceLoadSeq: 0,
+  loadingSurface: false,
+  draftsBySurface: new Map(),
+  preserveScrollAnchor: null,
 
   // Docs & Diff subviews
   workspaceMdFiles: [],
@@ -159,6 +172,81 @@ async function shareMarkdown(title, text) {
   await copyText(text, "Copied Markdown to clipboard");
 }
 
+function flashCopied(btn) {
+  if (!btn) return;
+  if (!btn.dataset.origHtml) btn.dataset.origHtml = btn.innerHTML;
+  btn.innerHTML = `${icon("check", 12)} Copied`;
+  clearTimeout(btn._copyTimer);
+  btn._copyTimer = setTimeout(() => {
+    if (btn.dataset.origHtml) {
+      btn.innerHTML = btn.dataset.origHtml;
+      delete btn.dataset.origHtml;
+    }
+  }, 1500);
+}
+
+async function withButtonBusy(btn, fn) {
+  if (!btn) return fn();
+  if (btn.dataset.busy === "1") return;
+  btn.dataset.busy = "1";
+  btn.disabled = true;
+  try {
+    return await fn();
+  } finally {
+    delete btn.dataset.busy;
+    btn.disabled = false;
+  }
+}
+
+function saveNavSession() {
+  try {
+    sessionStorage.setItem(
+      "orbit_nav_state",
+      JSON.stringify({
+        workspaceId: state.selectedWorkspaceId,
+        surfaceId: state.selectedSurfaceId,
+        navTab: state.navTab,
+        surfaceMode: state.surfaceMode,
+        mobileView: state.mobileView,
+      })
+    );
+  } catch {}
+  try {
+    if (state.selectedWorkspaceId && state.selectedSurfaceId && !window.location.hash.includes("e2ee=")) {
+      const nextHash = `#ws=${encodeURIComponent(state.selectedWorkspaceId)}&s=${encodeURIComponent(state.selectedSurfaceId)}`;
+      if (window.location.hash !== nextHash) {
+        window.history.replaceState({}, "", window.location.pathname + window.location.search + nextHash);
+      }
+    }
+  } catch {}
+}
+
+function loadNavSession() {
+  let saved = null;
+  try {
+    const raw = sessionStorage.getItem("orbit_nav_state");
+    if (raw) saved = JSON.parse(raw);
+  } catch {}
+  let hashWs = null;
+  let hashSurf = null;
+  try {
+    const h = (window.location.hash || "").replace(/^#/, "");
+    if (h && !h.includes("e2ee=")) {
+      const p = new URLSearchParams(h);
+      hashWs = p.get("ws");
+      hashSurf = p.get("s");
+    }
+  } catch {}
+  return {
+    workspaceId: hashSurf ? hashWs : saved?.workspaceId || hashWs,
+    surfaceId: hashSurf || saved?.surfaceId || null,
+    navTab: saved?.navTab || "sessions",
+    surfaceMode: saved?.surfaceMode || null,
+    mobileView: saved?.mobileView || null,
+    fromHash: Boolean(hashSurf),
+  };
+}
+
 function getSelectedWorkspace() {
   return (state.dashboard?.workspaces || []).find((w) => w.id === state.selectedWorkspaceId) || null;
 }
@@ -206,7 +294,11 @@ function mountShell() {
       <div id="stage-header"></div>
       <div id="stage-mobile-modes"></div>
       <div id="stage-tabs"></div>
-      <div class="stage-body" id="stage-body"></div>
+      <div id="stage-conn-banner"></div>
+      <div class="stage-body-wrap">
+        <div class="stage-body" id="stage-body"></div>
+        <button type="button" class="scroll-to-bottom-btn" id="scroll-to-bottom-btn" data-scroll-bottom aria-label="Jump to latest" style="display:none;"></button>
+      </div>
       <div id="stage-feed"></div>
       <div id="stage-composer"></div>
     </main>
@@ -363,6 +455,59 @@ function renderSidebarControls() {
   `;
 }
 
+let scrollRaf = 0;
+
+function updateScrollToBottomBtn() {
+  const btn = document.getElementById("scroll-to-bottom-btn");
+  const bodyEl = document.getElementById("stage-body");
+  if (!btn || !bodyEl) return;
+
+  const inStream = state.navTab === "sessions" && state.surfaceMode === "stream" && Boolean(state.surfaceDetail);
+  const distFromBottom = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight;
+  const show = inStream && !state.streamPinnedToBottom && bodyEl.clientHeight > 0 && distFromBottom > 160;
+
+  if (!show) {
+    btn.style.display = "none";
+    btn.classList.remove("visible");
+    return;
+  }
+
+  const surf = state.surfaceDetail?.surface;
+  const isLive = surf?.state === "running" || Boolean(state.surfaceDetail?.liveStream?.isStreaming);
+  btn.innerHTML = isLive
+    ? `<span class="live-pulse"></span><span>New output</span>${icon("chevronDown", 14)}`
+    : `<span>Jump to latest</span>${icon("chevronDown", 14)}`;
+  btn.style.display = "inline-flex";
+  btn.classList.add("visible");
+}
+
+function scrollStreamToBottom({ smooth = false } = {}) {
+  const bodyEl = document.getElementById("stage-body");
+  if (!bodyEl || bodyEl.clientHeight === 0) return;
+
+  state.programmaticScroll = true;
+  if (smooth) {
+    bodyEl.scrollTo({ top: bodyEl.scrollHeight, behavior: "smooth" });
+    state.programmaticScrollTop = bodyEl.scrollHeight - bodyEl.clientHeight;
+  } else {
+    bodyEl.scrollTop = bodyEl.scrollHeight;
+    state.programmaticScrollTop = bodyEl.scrollTop;
+  }
+
+  if (scrollRaf) cancelAnimationFrame(scrollRaf);
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0;
+    if (!smooth && state.programmaticScroll && state.streamPinnedToBottom && bodyEl.clientHeight > 0) {
+      bodyEl.scrollTop = bodyEl.scrollHeight;
+      state.programmaticScrollTop = bodyEl.scrollTop;
+    }
+    requestAnimationFrame(() => {
+      state.programmaticScroll = false;
+      updateScrollToBottomBtn();
+    });
+  });
+}
+
 function renderSidebarList() {
   const el = document.getElementById("sidebar-list");
   if (!el) return;
@@ -371,6 +516,7 @@ function renderSidebarList() {
   const q = state.searchQuery.toLowerCase().trim();
 
   if (!state.dashboard) {
+    state.lastSidebarSig = "";
     el.innerHTML = `<div class="empty-state"><p>Connecting to cmux...</p></div>`;
     return;
   }
@@ -392,6 +538,25 @@ function renderSidebarList() {
       return { ...ws, surfaces };
     })
     .filter((ws) => ws.surfaces.length > 0 || (!q && state.filterMode === "all"));
+
+  const sig = JSON.stringify({
+    nav: state.navTab,
+    sel: state.selectedSurfaceId,
+    f: state.filterMode,
+    q,
+    col: Array.from(state.collapsedWorkspaces),
+    ws: filteredWorkspaces.map((w) => [
+      w.id,
+      w.title,
+      w.unreadCount,
+      w.isPinned,
+      w.surfaces.map((s) => [s.id, s.title, s.state, s.hasHumanObligation, s.hasUnread, s.lastPreview]),
+    ]),
+  });
+  if (sig === state.lastSidebarSig) return;
+  state.lastSidebarSig = sig;
+
+  const prevScroll = el.scrollTop;
 
   if (filteredWorkspaces.length === 0) {
     el.innerHTML = `
@@ -457,6 +622,7 @@ function renderSidebarList() {
       </div>
     `;
   }).join("");
+  el.scrollTop = prevScroll;
 }
 
 // ==================== MAIN STAGE RENDERING ====================
@@ -491,6 +657,9 @@ function renderStageHeader() {
   if (!headerEl || !mobileModesEl || !tabsEl) return;
 
   if (state.navTab !== "sessions") {
+    const nonSessSig = `tab:${state.navTab}`;
+    if (state.lastHeaderSig === nonSessSig) return;
+    state.lastHeaderSig = nonSessSig;
     headerEl.innerHTML = `
       <header class="stage-header">
         <div class="stage-header-left">
@@ -512,6 +681,9 @@ function renderStageHeader() {
   const ws = getSelectedWorkspace();
   const surface = getSelectedSurface();
   if (!surface) {
+    const emptySig = "sessions:empty";
+    if (state.lastHeaderSig === emptySig) return;
+    state.lastHeaderSig = emptySig;
     headerEl.innerHTML = `
       <header class="stage-header">
         <div class="stage-header-left">
@@ -527,6 +699,21 @@ function renderStageHeader() {
     return;
   }
 
+  const headerSig = JSON.stringify([
+    ws?.id || "",
+    ws?.title || "",
+    surface.id,
+    surface.title,
+    surface.state,
+    surface.hasHumanObligation,
+    surface.agentKind,
+    surface.cwd || ws?.cwd || "",
+    state.surfaceMode,
+    (ws?.surfaces || []).map((s) => `${s.id}:${s.title}:${s.state}:${s.hasHumanObligation}`),
+  ]);
+  if (headerSig === state.lastHeaderSig) return;
+  state.lastHeaderSig = headerSig;
+
   const modes = getAvailableModes(surface);
   const modesHtml = `
     <div class="segmented" role="tablist">
@@ -535,13 +722,24 @@ function renderStageHeader() {
       `).join("")}
     </div>
   `;
+  const dotCls =
+    surface.hasHumanObligation || surface.state === "needs_input"
+      ? "needs_input"
+      : surface.state === "running"
+      ? "running"
+      : surface.hasUnread
+      ? "unread"
+      : "idle";
 
   headerEl.innerHTML = `
     <header class="stage-header">
       <div class="stage-header-left">
         <button type="button" class="icon-btn mobile-back-btn" data-mobile-back>${icon("back", 17)}</button>
         <div class="stage-title-group">
-          <h2 class="stage-title">${escapeHtml(surface.title || providerLabel(surface.agentKind))}</h2>
+          <div class="stage-title-row">
+            <span class="status-dot ${dotCls}" style="margin-top:0;" title="${escapeHtml(surface.state || "idle")}"></span>
+            <h2 class="stage-title">${escapeHtml(surface.title || providerLabel(surface.agentKind))}</h2>
+          </div>
           <div class="stage-subtitle">
             <span>${escapeHtml(providerLabel(surface.agentKind))}</span>
             ${ws ? `<span>·</span><span>${escapeHtml(ws.title)}</span>` : ""}
@@ -578,8 +776,39 @@ function renderStageHeader() {
         <button type="button" class="surface-tab-add" title="New Tab in Workspace" data-spawn-tab-here>${icon("plus", 14)}</button>
       </div>
     `;
+    tabsEl.querySelector(".surface-tab.active")?.scrollIntoView({ inline: "nearest", block: "nearest" });
   } else {
     tabsEl.innerHTML = "";
+  }
+}
+
+function renderStageConnBanner() {
+  const el = document.getElementById("stage-conn-banner");
+  if (!el) return;
+  const booting = Date.now() - state.bootedAt < 2500;
+  let mode = "";
+  if (!state.cmuxConnected) mode = "cmux_offline";
+  else if (!state.wsConnected && !booting) mode = "ws_reconnecting";
+
+  if (mode === state.lastConnBannerSig) return;
+  state.lastConnBannerSig = mode;
+
+  if (mode === "cmux_offline") {
+    el.innerHTML = `
+      <div class="stage-conn-banner error">
+        <span>cmux is unreachable on Mac</span>
+        <button type="button" class="btn btn-sm btn-accent" data-launch-cmux>Launch</button>
+      </div>
+    `;
+  } else if (mode === "ws_reconnecting") {
+    el.innerHTML = `
+      <div class="stage-conn-banner">
+        <span style="display:inline-flex;align-items:center;gap:7px;"><span class="live-pulse"></span><span>Reconnecting live stream…</span></span>
+        <button type="button" class="btn btn-sm" data-retry-ws>Retry</button>
+      </div>
+    `;
+  } else {
+    el.innerHTML = "";
   }
 }
 
@@ -624,13 +853,19 @@ function isPendingTurnActive(detail) {
   if (totalCount > p.baselineCount) {
     const tailUsers = msgs.slice(-3).filter((m) => m.role === "user");
     const normPending = p.text.replace(/\s+/g, " ").trim();
-    if (
+    const matchedUser =
+      normPending.length > 0 &&
       tailUsers.some((u) => {
         const ut = (u.text || "").replace(/\s+/g, " ").trim();
-        return ut === normPending || ut.includes(normPending.slice(0, 40)) || normPending.includes(ut.slice(0, 40));
-      }) ||
-      msgs.length > p.baselineCount + 1
-    ) {
+        return (
+          ut.length > 0 &&
+          (ut === normPending ||
+            ut.includes(normPending.slice(0, 40)) ||
+            normPending.includes(ut.slice(0, 40)))
+        );
+      });
+    const lastIsNewAssistant = msgs[msgs.length - 1]?.role === "assistant" && totalCount > p.baselineCount;
+    if (matchedUser || totalCount > p.baselineCount + 1 || lastIsNewAssistant) {
       state.pendingTurn = null;
       return false;
     }
@@ -1007,18 +1242,21 @@ function renderStageBody(force = false) {
     terminalCtrl.dispose();
     state.lastStreamSig = "";
     bodyEl.innerHTML = renderInboxPage(state);
+    updateScrollToBottomBtn();
     return;
   }
   if (state.navTab === "relay") {
     terminalCtrl.dispose();
     state.lastStreamSig = "";
     bodyEl.innerHTML = renderRelayPage(state);
+    updateScrollToBottomBtn();
     return;
   }
   if (state.navTab === "vault") {
     terminalCtrl.dispose();
     state.lastStreamSig = "";
     bodyEl.innerHTML = renderVaultPage(state);
+    updateScrollToBottomBtn();
     return;
   }
 
@@ -1026,13 +1264,24 @@ function renderStageBody(force = false) {
   if (!detail) {
     terminalCtrl.dispose();
     state.lastStreamSig = "";
-    bodyEl.innerHTML = `
-      <div class="empty-state">
-        <h3>No session selected</h3>
-        <p>Choose a workspace surface from the sidebar, or launch a new session.</p>
-        <button type="button" class="btn btn-accent btn-sm" data-open-modal="spawn">${icon("plus", 14)} New Session</button>
-      </div>
-    `;
+    if (state.selectedSurfaceId && state.loadingSurface) {
+      bodyEl.innerHTML = `
+        <div class="stream-loading">
+          <div class="skeleton-line wide"></div>
+          <div class="skeleton-line"></div>
+          <div class="skeleton-line short"></div>
+        </div>
+      `;
+    } else {
+      bodyEl.innerHTML = `
+        <div class="empty-state">
+          <h3>No session selected</h3>
+          <p>Choose a workspace surface from the sidebar, or launch a new session.</p>
+          <button type="button" class="btn btn-accent btn-sm" data-open-modal="spawn">${icon("plus", 14)} New Session</button>
+        </div>
+      `;
+    }
+    updateScrollToBottomBtn();
     return;
   }
 
@@ -1056,6 +1305,7 @@ function renderStageBody(force = false) {
     const host = bodyEl.querySelector("#cli-term-host");
     terminalCtrl.mount(host, detail.workspaceId, detail.surface.id);
     terminalCtrl.update(detail.rawTerminalAnsi || detail.rawTerminalText || "");
+    updateScrollToBottomBtn();
     return;
   }
 
@@ -1064,18 +1314,21 @@ function renderStageBody(force = false) {
   if (state.surfaceMode === "docs") {
     state.lastStreamSig = "docs";
     bodyEl.innerHTML = renderDocsContent(detail);
+    updateScrollToBottomBtn();
     return;
   }
 
   if (state.surfaceMode === "diff") {
     state.lastStreamSig = "diff";
     bodyEl.innerHTML = renderDiffContent();
+    updateScrollToBottomBtn();
     return;
   }
 
   if (state.surfaceMode === "browser") {
     state.lastStreamSig = "browser";
     bodyEl.innerHTML = renderBrowserContent(detail);
+    updateScrollToBottomBtn();
     return;
   }
 
@@ -1100,12 +1353,19 @@ function renderStageBody(force = false) {
     pendingActive ? `pending:${state.pendingTurn.sentAt}` : "",
   ].join("|");
 
-  if (!force && sig === state.lastStreamSig) return;
+  if (!force && sig === state.lastStreamSig) {
+    if (state.streamPinnedToBottom && bodyEl.clientHeight > 0 && bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight > 4) {
+      scrollStreamToBottom();
+    }
+    updateScrollToBottomBtn();
+    return;
+  }
 
-  const wasNearBottom = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight < 120;
   const prevTop = bodyEl.scrollTop;
   const isNewSurface = !state.lastStreamSig.startsWith(detail.surface.id + "|");
-  const shouldForceScrollBottom = isNewSurface || wasNearBottom || Boolean(state.pendingTurn?.justSent);
+  const shouldForceScrollBottom =
+    !state.preserveScrollAnchor &&
+    (isNewSurface || state.streamPinnedToBottom || Boolean(state.pendingTurn?.justSent));
   if (state.pendingTurn?.justSent) state.pendingTurn.justSent = false;
   state.lastStreamSig = sig;
 
@@ -1187,10 +1447,27 @@ function renderStageBody(force = false) {
     }
   }
 
-  if (shouldForceScrollBottom) {
-    bodyEl.scrollTop = bodyEl.scrollHeight;
+  if (state.preserveScrollAnchor && (detail.messages?.length || 0) > state.preserveScrollAnchor.prevMsgCount) {
+    const anchor = state.preserveScrollAnchor;
+    state.preserveScrollAnchor = null;
+    const delta = bodyEl.scrollHeight - anchor.prevScrollHeight;
+    state.programmaticScroll = true;
+    bodyEl.scrollTop = Math.max(0, anchor.prevScrollTop + delta);
+    state.programmaticScrollTop = bodyEl.scrollTop;
+    requestAnimationFrame(() => {
+      state.programmaticScroll = false;
+      updateScrollToBottomBtn();
+    });
+  } else if (shouldForceScrollBottom) {
+    state.streamPinnedToBottom = true;
+    scrollStreamToBottom();
   } else {
+    state.programmaticScroll = true;
     bodyEl.scrollTop = prevTop;
+    requestAnimationFrame(() => {
+      state.programmaticScroll = false;
+      updateScrollToBottomBtn();
+    });
   }
 }
 
@@ -1378,6 +1655,7 @@ function renderAll(forceBody = false) {
   renderSidebarControls();
   renderSidebarList();
   renderStageHeader();
+  renderStageConnBanner();
   renderStageFeed();
   renderStageBody(forceBody);
   renderComposer();
@@ -1405,14 +1683,25 @@ async function loadProviders() {
   } catch {}
 }
 
-async function selectSurface(workspaceId, surfaceId, { switchToDetail = true } = {}) {
+async function selectSurface(workspaceId, surfaceId, { switchToDetail = true, keepScrollAnchor = false, restoredMode = null } = {}) {
   const changed = state.selectedSurfaceId !== surfaceId || state.selectedWorkspaceId !== workspaceId;
+  if (changed && state.selectedSurfaceId) {
+    if (state.composerText) state.draftsBySurface.set(state.selectedSurfaceId, state.composerText);
+    else state.draftsBySurface.delete(state.selectedSurfaceId);
+    state.composerText = state.draftsBySurface.get(surfaceId) || "";
+    state.attachments = [];
+  }
+
   state.selectedWorkspaceId = workspaceId;
   state.selectedSurfaceId = surfaceId;
   state.navTab = "sessions";
   if (switchToDetail) state.mobileView = "detail";
 
   if (changed) {
+    state.surfaceLoadSeq += 1;
+    state.surfaceDetail = null;
+    state.loadingSurface = true;
+    state.streamPinnedToBottom = true;
     state.messageLimit = 40;
     state.activeDocPath = null;
     state.activeDocContent = null;
@@ -1421,38 +1710,65 @@ async function selectSurface(workspaceId, surfaceId, { switchToDetail = true } =
     state.modelPopoverOpen = false;
     state.lastStreamSig = "";
     state.lastFeedSig = "";
+    if (state.pendingTurn && state.pendingTurn.surfaceId !== surfaceId) {
+      state.pendingTurn = null;
+    }
+  } else if (switchToDetail && !keepScrollAnchor) {
+    state.streamPinnedToBottom = true;
   }
 
+  const seq = state.surfaceLoadSeq;
   const surface = getSelectedSurface();
   if (surface) {
     if (surface.kind === "markdown") state.surfaceMode = "docs";
     else if (surface.kind === "browser") state.surfaceMode = "browser";
-    else if (changed) state.surfaceMode = "stream";
+    else if (changed) {
+      state.surfaceMode = restoredMode || (surface.agentKind === "shell" ? "cli" : "stream");
+    }
   }
 
+  saveNavSession();
   renderAll(true);
+  if (changed) {
+    document.querySelector("#sidebar-list .surface-row.active")?.scrollIntoView({ block: "nearest" });
+  }
+  if (!changed && switchToDetail && !keepScrollAnchor && state.surfaceMode === "stream") {
+    scrollStreamToBottom();
+  }
   socket?.watch(workspaceId, surfaceId, state.messageLimit);
 
   try {
     const detail = await apiGet(
       `/api/surface?workspaceId=${encodeURIComponent(workspaceId)}&surfaceId=${encodeURIComponent(surfaceId)}&limit=${state.messageLimit}`
     );
-    if (state.selectedSurfaceId === surfaceId) {
+    if (state.selectedSurfaceId === surfaceId && seq === state.surfaceLoadSeq) {
+      state.loadingSurface = false;
       applySurfaceDetail(detail, true);
       loadSlashCommands(detail.surface.agentKind, detail.surface.cwd || getSelectedWorkspace()?.cwd);
       loadWorkspaceMdFiles(detail.surface.cwd || getSelectedWorkspace()?.cwd);
     }
   } catch (err) {
+    if (state.selectedSurfaceId === surfaceId && seq === state.surfaceLoadSeq) {
+      state.loadingSurface = false;
+      renderStageBody(true);
+    }
     toast(err.message || "Failed to load surface", true);
   }
 }
 
 function applySurfaceDetail(detail, force = false) {
   state.surfaceDetail = detail;
+  state.loadingSurface = false;
   if (detail.surface.kind === "markdown" && state.surfaceMode === "stream") {
     state.surfaceMode = "docs";
   } else if (detail.surface.kind === "browser" && state.surfaceMode === "stream") {
     state.surfaceMode = "browser";
+  } else if (
+    detail.modeDefault === "terminal" &&
+    state.surfaceMode === "stream" &&
+    !state.userChosenModeForSurface.has(detail.surface.id)
+  ) {
+    state.surfaceMode = "cli";
   }
   renderStageHeader();
   renderStageFeed();
@@ -1611,8 +1927,10 @@ async function sendComposer() {
   // Instant optimistic UI: clear composer & show user turn + live streaming indicator immediately (<16ms)
   state.sending = true;
   state.composerText = "";
+  state.draftsBySurface.delete(surface.id);
   state.attachments = [];
   state.slashOpen = false;
+  state.streamPinnedToBottom = true;
   if (!isHookMode) {
     state.pendingTurn = {
       surfaceId: surface.id,
@@ -1651,8 +1969,7 @@ async function sendComposer() {
     }
     socket?.refresh();
     // Follow-up fast sync so the streamed thinking/response appears immediately even if WS is waking up
-    setTimeout(() => syncActiveSurface(), 300);
-    setTimeout(() => syncActiveSurface(), 1100);
+    setTimeout(() => syncActiveSurface(), 350);
   } catch (err) {
     // Clean optimistic rollback on error
     state.pendingTurn = null;
@@ -1665,6 +1982,9 @@ async function sendComposer() {
   } finally {
     state.sending = false;
     renderComposer();
+    if (window.innerWidth >= 920) {
+      document.getElementById("composer-input")?.focus();
+    }
   }
 }
 
@@ -1702,14 +2022,51 @@ function applyDashboard(snap) {
     state.relay.spawnWorkspaceId = snap.workspaces[0].id;
   }
 
-  // On desktop initial load, auto-open the currently selected workspace/surface so the right stage is immediately alive
+  const isDesktop = window.innerWidth >= 920;
+
+  // On initial load, restore saved surface (or URL hash deep-link) if present, else pick Mac's focused surface
   if (!state.selectedSurfaceId && snap?.workspaces?.length > 0) {
-    const selWs = snap.workspaces.find((w) => w.isSelected) || snap.workspaces[0];
-    const selSurf = selWs.surfaces?.find((s) => s.isFocused) || selWs.surfaces?.[0];
-    if (selWs && selSurf) {
-      const isDesktop = window.innerWidth >= 920;
-      selectSurface(selWs.id, selSurf.id, { switchToDetail: isDesktop });
+    const saved = loadNavSession();
+    let targetWs = null;
+    let targetSurf = null;
+    if (saved.surfaceId) {
+      for (const w of snap.workspaces) {
+        const s = (w.surfaces || []).find((x) => x.id === saved.surfaceId);
+        if (s) {
+          targetWs = w;
+          targetSurf = s;
+          break;
+        }
+      }
+    }
+    if (!targetWs || !targetSurf) {
+      targetWs = snap.workspaces.find((w) => w.isSelected) || snap.workspaces[0];
+      targetSurf = targetWs.surfaces?.find((s) => s.isFocused) || targetWs.surfaces?.[0];
+    }
+    if (targetWs && targetSurf) {
+      const shouldDetail = isDesktop || saved.fromHash || saved.mobileView === "detail";
+      selectSurface(targetWs.id, targetSurf.id, {
+        switchToDetail: shouldDetail,
+        restoredMode: saved.surfaceMode,
+      });
       return;
+    }
+  }
+
+  // Recover gracefully if the currently selected surface was closed in cmux
+  if (state.selectedSurfaceId && snap?.workspaces?.length > 0 && !state.loadingSurface) {
+    const stillExists = snap.workspaces.some((w) =>
+      (w.surfaces || []).some((s) => s.id === state.selectedSurfaceId)
+    );
+    if (!stillExists) {
+      const prevWs = snap.workspaces.find((w) => w.id === state.selectedWorkspaceId) || snap.workspaces[0];
+      const nextSurf = prevWs?.surfaces?.[0];
+      if (prevWs && nextSurf) {
+        selectSurface(prevWs.id, nextSurf.id, { switchToDetail: isDesktop || state.mobileView === "detail" });
+        return;
+      }
+      state.selectedSurfaceId = null;
+      state.surfaceDetail = null;
     }
   }
 
@@ -1718,6 +2075,7 @@ function applyDashboard(snap) {
   renderSidebarOfflineAndAttention();
   renderSidebarControls();
   renderSidebarList();
+  renderStageConnBanner();
   if (state.navTab === "sessions") {
     renderStageHeader();
   } else if (state.navTab === "inbox") {
@@ -1731,6 +2089,18 @@ function setupEvents() {
   // Click delegation
   document.addEventListener("click", async (e) => {
     const target = e.target;
+
+    // Dismiss composer popovers when clicking outside
+    if (
+      (state.modelPopoverOpen || state.slashOpen) &&
+      !target.closest("#composer-popover") &&
+      !target.closest("[data-toggle-model-pop]") &&
+      !target.closest("#composer-input")
+    ) {
+      state.modelPopoverOpen = false;
+      state.slashOpen = false;
+      renderComposer();
+    }
 
     // Close modal on scrim click or close button
     const closeBtn = target.closest("[data-close-modal]");
@@ -1781,6 +2151,12 @@ function setupEvents() {
       apiAction("launch_cmux").then(() => toast("Launching cmux on Mac...")).catch((err) => toast(err.message, true));
       return;
     }
+    if (target.closest("[data-retry-ws]")) {
+      socket?.ensureConnected();
+      syncActiveSurface();
+      toast("Reconnecting...");
+      return;
+    }
     if (target.closest("[data-refresh-all]")) {
       socket?.refresh();
       if (state.navTab === "inbox") loadInboxData();
@@ -1809,6 +2185,7 @@ function setupEvents() {
     if (target.closest("[data-mobile-back]")) {
       state.mobileView = "list";
       if (state.navTab !== "sessions") state.navTab = "sessions";
+      saveNavSession();
       renderAll(true);
       return;
     }
@@ -1851,6 +2228,8 @@ function setupEvents() {
     const modeBtn = target.closest("[data-surface-mode]");
     if (modeBtn) {
       state.surfaceMode = modeBtn.dataset.surfaceMode;
+      if (state.selectedSurfaceId) state.userChosenModeForSurface.add(state.selectedSurfaceId);
+      saveNavSession();
       renderStageHeader();
       renderStageBody(true);
       renderComposer();
@@ -1896,10 +2275,43 @@ function setupEvents() {
     }
 
     // Stream actions
-    if (target.closest("[data-load-earlier]")) {
+    if (target.closest("[data-scroll-bottom]")) {
+      state.streamPinnedToBottom = true;
+      scrollStreamToBottom({ smooth: true });
+      return;
+    }
+
+    const loadEarlierBtn = target.closest("[data-load-earlier]");
+    if (loadEarlierBtn) {
+      const wsId = state.selectedWorkspaceId;
+      const surfId = state.selectedSurfaceId;
+      if (!wsId || !surfId) return;
+      const bodyEl = document.getElementById("stage-body");
+      const prevScrollHeight = bodyEl ? bodyEl.scrollHeight : 0;
+      const prevScrollTop = bodyEl ? bodyEl.scrollTop : 0;
+      const prevMsgCount = state.surfaceDetail?.messages?.length || 0;
+      state.streamPinnedToBottom = false;
+      state.programmaticScroll = false;
+      if (bodyEl) {
+        state.preserveScrollAnchor = { prevScrollHeight, prevScrollTop, prevMsgCount };
+      }
       state.messageLimit += 40;
-      if (state.selectedWorkspaceId && state.selectedSurfaceId) {
-        selectSurface(state.selectedWorkspaceId, state.selectedSurfaceId, { switchToDetail: true });
+      const nextLimit = state.messageLimit;
+      const seq = state.surfaceLoadSeq;
+      loadEarlierBtn.disabled = true;
+      loadEarlierBtn.textContent = "Loading earlier turns…";
+      socket?.watch(wsId, surfId, nextLimit);
+      try {
+        const detail = await apiGet(
+          `/api/surface?workspaceId=${encodeURIComponent(wsId)}&surfaceId=${encodeURIComponent(surfId)}&limit=${nextLimit}`
+        );
+        if (state.selectedSurfaceId === surfId && seq === state.surfaceLoadSeq) {
+          applySurfaceDetail(detail, true);
+        }
+      } catch (err) {
+        state.preserveScrollAnchor = null;
+        loadEarlierBtn.disabled = false;
+        toast(err.message || "Failed to load earlier turns", true);
       }
       return;
     }
@@ -1907,7 +2319,10 @@ function setupEvents() {
     const copyCodeBtn = target.closest("[data-copy-code]");
     if (copyCodeBtn) {
       const pre = copyCodeBtn.closest(".md-code-block")?.querySelector("pre");
-      if (pre) copyText(pre.textContent || "", "Code copied");
+      if (pre) {
+        copyText(pre.textContent || "", "Code copied");
+        flashCopied(copyCodeBtn);
+      }
       return;
     }
 
@@ -1928,7 +2343,10 @@ function setupEvents() {
     const copyTurnBtn = target.closest("[data-copy-turn]");
     if (copyTurnBtn) {
       const msg = state.surfaceDetail?.messages?.[Number(copyTurnBtn.dataset.copyTurn)];
-      if (msg) copyText(msg.text || "", "Markdown copied");
+      if (msg) {
+        copyText(msg.text || "", "Markdown copied");
+        flashCopied(copyTurnBtn);
+      }
       return;
     }
 
@@ -1961,16 +2379,18 @@ function setupEvents() {
     // Feed Actions
     const permBtn = target.closest("[data-feed-perm]");
     if (permBtn) {
-      try {
-        await apiAction("feed_permission_reply", {
-          requestId: permBtn.dataset.reqId,
-          mode: permBtn.dataset.feedPerm,
-        });
-        toast("Decision sent");
-        socket?.refresh();
-      } catch (err) {
-        toast(err.message, true);
-      }
+      await withButtonBusy(permBtn, async () => {
+        try {
+          await apiAction("feed_permission_reply", {
+            requestId: permBtn.dataset.reqId,
+            mode: permBtn.dataset.feedPerm,
+          });
+          toast("Decision sent");
+          socket?.refresh();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
       return;
     }
 
@@ -1978,17 +2398,19 @@ function setupEvents() {
     if (planBtn) {
       const reqId = planBtn.dataset.reqId;
       const mode = planBtn.dataset.feedPlan;
-      try {
-        await apiAction("feed_exit_plan_reply", {
-          requestId: reqId,
-          mode,
-          feedback: state.planFeedback[reqId] || undefined,
-        });
-        toast("Plan response sent");
-        socket?.refresh();
-      } catch (err) {
-        toast(err.message, true);
-      }
+      await withButtonBusy(planBtn, async () => {
+        try {
+          await apiAction("feed_exit_plan_reply", {
+            requestId: reqId,
+            mode,
+            feedback: state.planFeedback[reqId] || undefined,
+          });
+          toast("Plan response sent");
+          socket?.refresh();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
       return;
     }
 
@@ -1998,13 +2420,15 @@ function setupEvents() {
       const val = qOptBtn.dataset.feedQOpt;
       const isMulti = qOptBtn.dataset.multi === "1";
       if (!isMulti) {
-        try {
-          await apiAction("feed_question_reply", { requestId: reqId, selections: [val] });
-          toast("Answer sent");
-          socket?.refresh();
-        } catch (err) {
-          toast(err.message, true);
-        }
+        await withButtonBusy(qOptBtn, async () => {
+          try {
+            await apiAction("feed_question_reply", { requestId: reqId, selections: [val] });
+            toast("Answer sent");
+            socket?.refresh();
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
       } else {
         if (!state.questionSelections[reqId]) state.questionSelections[reqId] = new Set();
         const set = state.questionSelections[reqId];
@@ -2025,30 +2449,34 @@ function setupEvents() {
         toast("Select at least one option", true);
         return;
       }
-      try {
-        await apiAction("feed_question_reply", { requestId: reqId, selections });
-        delete state.questionSelections[reqId];
-        toast("Selection submitted");
-        socket?.refresh();
-      } catch (err) {
-        toast(err.message, true);
-      }
+      await withButtonBusy(qSubmitBtn, async () => {
+        try {
+          await apiAction("feed_question_reply", { requestId: reqId, selections });
+          delete state.questionSelections[reqId];
+          toast("Selection submitted");
+          socket?.refresh();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
       return;
     }
 
     const ansPromptBtn = target.closest("[data-answer-prompt-key]");
     if (ansPromptBtn) {
-      try {
-        await apiAction("answer_prompt", {
-          workspaceId: ansPromptBtn.dataset.wsId,
-          surfaceId: ansPromptBtn.dataset.surfId,
-          key: ansPromptBtn.dataset.answerPromptKey,
-        });
-        toast("Sent response");
-        socket?.refresh();
-      } catch (err) {
-        toast(err.message, true);
-      }
+      await withButtonBusy(ansPromptBtn, async () => {
+        try {
+          await apiAction("answer_prompt", {
+            workspaceId: ansPromptBtn.dataset.wsId,
+            surfaceId: ansPromptBtn.dataset.surfId,
+            key: ansPromptBtn.dataset.answerPromptKey,
+          });
+          toast("Sent response");
+          socket?.refresh();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
       return;
     }
 
@@ -2435,12 +2863,19 @@ function setupEvents() {
     const surfInterrupt = target.closest("[data-surf-interrupt]");
     if (surfInterrupt && state.selectedWorkspaceId && state.selectedSurfaceId) {
       const hard = surfInterrupt.dataset.surfInterrupt === "hard";
-      apiAction("interrupt_surface", {
-        workspaceId: state.selectedWorkspaceId,
-        surfaceId: state.selectedSurfaceId,
-        sessionId: getSelectedSurface()?.sessionId,
-        hard,
-      }).then(() => toast(hard ? "Sent Ctrl+C" : "Interrupted")).catch((err) => toast(err.message, true));
+      await withButtonBusy(surfInterrupt, async () => {
+        try {
+          await apiAction("interrupt_surface", {
+            workspaceId: state.selectedWorkspaceId,
+            surfaceId: state.selectedSurfaceId,
+            sessionId: getSelectedSurface()?.sessionId,
+            hard,
+          });
+          toast(hard ? "Sent Ctrl+C" : "Interrupted");
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
       return;
     }
     const surfOp = target.closest("[data-surf-op]");
@@ -2563,8 +2998,21 @@ function setupEvents() {
     if (e.dataTransfer?.files?.length) handleFileUploads(e.dataTransfer.files);
   });
 
-  // Keyboard navigation in composer & global Escape
+  // Keyboard navigation in composer, shortcuts & global Escape
   document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (window.innerWidth < 920) {
+        state.mobileView = "list";
+        state.navTab = "sessions";
+        renderAll(false);
+      }
+      const searchEl = document.getElementById("sidebar-search");
+      searchEl?.focus();
+      searchEl?.select?.();
+      return;
+    }
+
     if (e.key === "Escape") {
       if (state.modal) {
         state.modal = null;
@@ -2577,6 +3025,23 @@ function setupEvents() {
         renderComposer();
         return;
       }
+      if (document.activeElement?.id === "sidebar-search") {
+        const inp = document.getElementById("sidebar-search");
+        if (state.searchQuery) {
+          state.searchQuery = "";
+          if (inp) inp.value = "";
+          renderSidebarList();
+        }
+        inp?.blur();
+        return;
+      }
+    }
+
+    const fileRef = e.target.closest?.("[data-open-file]");
+    if (fileRef && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      openFileInDocs(fileRef.dataset.openFile);
+      return;
     }
 
     if (e.target.id === "composer-input") {
@@ -2618,26 +3083,42 @@ function setupEvents() {
     if (form.id === "spawn-form") {
       e.preventDefault();
       const sp = state.spawn;
-      try {
-        const action = sp.target === "surface" ? "spawn_surface" : "spawn_workspace";
-        await apiAction(action, {
-          workspaceId: sp.target === "surface" ? state.selectedWorkspaceId : undefined,
-          provider: sp.provider,
-          model: sp.model || undefined,
-          effort: sp.effort || undefined,
-          cwd: sp.cwd.trim() || undefined,
-          title: sp.title.trim() || undefined,
-          initialPrompt: sp.initialPrompt.trim() || undefined,
-        });
-        state.modal = null;
-        state.spawn.title = "";
-        state.spawn.initialPrompt = "";
-        renderModal();
-        toast(`Launched ${providerLabel(sp.provider)}`);
-        socket?.refresh();
-      } catch (err) {
-        toast(err.message || "Launch failed", true);
-      }
+      const submitBtn = document.querySelector('button[type="submit"][form="spawn-form"], #spawn-form button[type="submit"]');
+      await withButtonBusy(submitBtn, async () => {
+        try {
+          const action = sp.target === "surface" ? "spawn_surface" : "spawn_workspace";
+          const res = await apiAction(action, {
+            workspaceId: sp.target === "surface" ? state.selectedWorkspaceId : undefined,
+            provider: sp.provider,
+            model: sp.model || undefined,
+            effort: sp.effort || undefined,
+            cwd: sp.cwd.trim() || undefined,
+            title: sp.title.trim() || undefined,
+            initialPrompt: sp.initialPrompt.trim() || undefined,
+          });
+          state.modal = null;
+          state.spawn.title = "";
+          state.spawn.initialPrompt = "";
+          renderModal();
+          toast(`Launched ${providerLabel(sp.provider)}`);
+          const snap = await apiGet("/api/dashboard").catch(() => null);
+          if (snap) applyDashboard(snap);
+          const targetWsId = res.workspaceId || res.data?.workspace_id || state.selectedWorkspaceId;
+          const matchedWs = (state.dashboard?.workspaces || []).find((w) => w.id === targetWsId);
+          const targetSurfId =
+            res.surfaceId ||
+            res.data?.surface_id ||
+            res.data?.surface?.id ||
+            matchedWs?.surfaces?.[matchedWs.surfaces.length - 1]?.id;
+          if (targetWsId && targetSurfId) {
+            selectSurface(targetWsId, targetSurfId, { switchToDetail: true });
+          } else {
+            socket?.refresh();
+          }
+        } catch (err) {
+          toast(err.message || "Launch failed", true);
+        }
+      });
       return;
     }
 
@@ -2648,70 +3129,76 @@ function setupEvents() {
         toast("Enter Markdown content or an instruction to relay", true);
         return;
       }
-      try {
-        if (r.mode === "existing") {
-          const [wsId, surfId] = (r.targetKey || "").split("::");
-          if (!wsId || !surfId) {
-            toast("Select a target surface", true);
-            return;
+      const submitBtn = form.querySelector('button[type="submit"]');
+      await withButtonBusy(submitBtn, async () => {
+        try {
+          if (r.mode === "existing") {
+            const [wsId, surfId] = (r.targetKey || "").split("::");
+            if (!wsId || !surfId) {
+              toast("Select a target surface", true);
+              return;
+            }
+            await apiAction("relay_to_provider", {
+              mode: "existing",
+              targetWorkspaceId: wsId,
+              targetSurfaceId: surfId,
+              deliveryMode: r.deliveryMode,
+              fromLabel: r.fromLabel || "cmux Orbit",
+              instruction: r.instruction,
+              content: r.content,
+            });
+            toast("Relayed to surface");
+            selectSurface(wsId, surfId, { switchToDetail: true });
+          } else {
+            const ws = (state.dashboard?.workspaces || []).find((w) => w.id === r.spawnWorkspaceId);
+            const res = await apiAction("relay_to_provider", {
+              mode: "spawn",
+              targetWorkspaceId: r.spawnWorkspaceId,
+              provider: r.provider,
+              model: r.model || undefined,
+              effort: r.effort || undefined,
+              cwd: ws?.cwd || undefined,
+              fromLabel: r.fromLabel || "cmux Orbit",
+              instruction: r.instruction,
+              content: r.content,
+            });
+            toast(`Spawned ${providerLabel(r.provider)} with relay`);
+            socket?.refresh();
+            if (res.workspaceId && res.surfaceId) {
+              selectSurface(res.workspaceId, res.surfaceId, { switchToDetail: true });
+            }
           }
-          await apiAction("relay_to_provider", {
-            mode: "existing",
-            targetWorkspaceId: wsId,
-            targetSurfaceId: surfId,
-            deliveryMode: r.deliveryMode,
-            fromLabel: r.fromLabel || "cmux Orbit",
-            instruction: r.instruction,
-            content: r.content,
-          });
-          toast("Relayed to surface");
-          selectSurface(wsId, surfId, { switchToDetail: true });
-        } else {
-          const ws = (state.dashboard?.workspaces || []).find((w) => w.id === r.spawnWorkspaceId);
-          const res = await apiAction("relay_to_provider", {
-            mode: "spawn",
-            targetWorkspaceId: r.spawnWorkspaceId,
-            provider: r.provider,
-            model: r.model || undefined,
-            effort: r.effort || undefined,
-            cwd: ws?.cwd || undefined,
-            fromLabel: r.fromLabel || "cmux Orbit",
-            instruction: r.instruction,
-            content: r.content,
-          });
-          toast(`Spawned ${providerLabel(r.provider)} with relay`);
-          socket?.refresh();
-          if (res.workspaceId && res.surfaceId) {
-            selectSurface(res.workspaceId, res.surfaceId, { switchToDetail: true });
-          }
+        } catch (err) {
+          toast(err.message || "Relay failed", true);
         }
-      } catch (err) {
-        toast(err.message || "Relay failed", true);
-      }
+      });
       return;
     }
 
     if (form.id === "agent-msg-form") {
       e.preventDefault();
       const m = state.agentMsgDraft;
-      try {
-        const payload = { text: m.text, deliveryMode: m.deliveryMode };
-        if (m.replyToMessageId) {
-          payload.replyToMessageId = m.replyToMessageId;
-        } else {
-          const [wsId, surfId] = (m.targetKey || "").split("::");
-          payload.targetWorkspaceId = wsId;
-          payload.targetSurfaceId = surfId;
+      const submitBtn = document.querySelector('button[type="submit"][form="agent-msg-form"], #agent-msg-form button[type="submit"]');
+      await withButtonBusy(submitBtn, async () => {
+        try {
+          const payload = { text: m.text, deliveryMode: m.deliveryMode };
+          if (m.replyToMessageId) {
+            payload.replyToMessageId = m.replyToMessageId;
+          } else {
+            const [wsId, surfId] = (m.targetKey || "").split("::");
+            payload.targetWorkspaceId = wsId;
+            payload.targetSurfaceId = surfId;
+          }
+          await apiAction("send_agent_message", payload);
+          state.modal = null;
+          renderModal();
+          toast("Message sent");
+          loadInboxData();
+          socket?.refresh();
+        } catch (err) {
+          toast(err.message || "Failed to send message", true);
         }
-        await apiAction("send_agent_message", payload);
-        state.modal = null;
-        renderModal();
-        toast("Message sent");
-        loadInboxData();
-        socket?.refresh();
-      } catch (err) {
-        toast(err.message || "Failed to send message", true);
-      }
+      });
       return;
     }
 
@@ -2731,17 +3218,79 @@ function setupEvents() {
     }
   });
 
+  // Stream scroll tracking & resize bottom-pinning
+  const stageBodyEl = document.getElementById("stage-body");
+  if (stageBodyEl) {
+    stageBodyEl.addEventListener(
+      "scroll",
+      () => {
+        if (
+          stageBodyEl.clientHeight === 0 ||
+          state.navTab !== "sessions" ||
+          state.surfaceMode !== "stream"
+        ) {
+          return;
+        }
+        if (
+          state.programmaticScroll &&
+          Math.abs(stageBodyEl.scrollTop - (state.programmaticScrollTop ?? -9999)) <= 4
+        ) {
+          return;
+        }
+        state.programmaticScroll = false;
+        const dist = stageBodyEl.scrollHeight - stageBodyEl.scrollTop - stageBodyEl.clientHeight;
+        state.streamPinnedToBottom = dist < 80;
+        updateScrollToBottomBtn();
+      },
+      { passive: true }
+    );
+
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => {
+        if (
+          state.navTab === "sessions" &&
+          state.surfaceMode === "stream" &&
+          state.streamPinnedToBottom &&
+          stageBodyEl.clientHeight > 0
+        ) {
+          scrollStreamToBottom();
+        } else {
+          updateScrollToBottomBtn();
+        }
+      });
+      ro.observe(stageBodyEl);
+    }
+
+    // Re-pin stream bottom when inline images finish loading asynchronously
+    stageBodyEl.addEventListener(
+      "load",
+      (e) => {
+        if (e.target?.tagName === "IMG" && state.streamPinnedToBottom && state.surfaceMode === "stream") {
+          scrollStreamToBottom();
+        }
+      },
+      true
+    );
+  }
+
   // Mobile iOS keyboard viewport height sync
   if (window.visualViewport) {
     const syncViewport = () => {
       const app = document.getElementById("app");
       if (app && window.innerWidth < 920) {
         app.style.height = `${window.visualViewport.height}px`;
+        if (window.visualViewport.offsetTop > 0) {
+          window.scrollTo(0, 0);
+        }
       } else if (app) {
         app.style.height = "";
       }
+      if (state.streamPinnedToBottom && state.surfaceMode === "stream" && state.navTab === "sessions") {
+        scrollStreamToBottom();
+      }
     };
     window.visualViewport.addEventListener("resize", syncViewport);
+    window.visualViewport.addEventListener("scroll", syncViewport);
     window.addEventListener("resize", syncViewport);
   }
 }
@@ -2764,16 +3313,20 @@ async function boot() {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
   }
 
+  await ensureCookieSession();
+
   socket = new OrbitSocket(
     (msg) => {
       if (msg.type === "cmux_status") {
         state.cmuxConnected = !!msg.connected;
         renderSidebarHeader();
         renderSidebarOfflineAndAttention();
+        renderStageConnBanner();
       } else if (msg.type === "dashboard" && msg.data) {
         applyDashboard(msg.data);
       } else if (msg.type === "surface_detail" && msg.data) {
         if (msg.data.surface?.id === state.selectedSurfaceId) {
+          state.lastWsSurfacePushAt = Date.now();
           applySurfaceDetail(msg.data, false);
         }
       }
@@ -2781,12 +3334,34 @@ async function boot() {
     (connected) => {
       state.wsConnected = connected;
       renderSidebarHeader();
+      renderStageConnBanner();
       if (connected && state.selectedWorkspaceId && state.selectedSurfaceId) {
         syncActiveSurface();
       }
     }
   );
   socket.connect();
+  setTimeout(renderStageConnBanner, 2600);
+
+  // Resilient HTTP fallback watchdog: if WS disconnects or stalls mid-stream, keep active surface fresh
+  let fallbackSyncInFlight = false;
+  setInterval(async () => {
+    if (fallbackSyncInFlight || document.visibilityState === "hidden") return;
+    if (state.navTab !== "sessions" || !state.selectedWorkspaceId || !state.selectedSurfaceId) return;
+    const isActiveTurn =
+      Boolean(state.pendingTurn) ||
+      state.surfaceDetail?.surface?.state === "running" ||
+      Boolean(state.surfaceDetail?.liveStream?.isStreaming);
+    const staleWs = Date.now() - state.lastWsSurfacePushAt > 2500;
+    if (!state.wsConnected || (isActiveTurn && staleWs)) {
+      fallbackSyncInFlight = true;
+      try {
+        await syncActiveSurface();
+      } finally {
+        fallbackSyncInFlight = false;
+      }
+    }
+  }, 2200);
 
   // Wake recovery: when returning to the tab / unlocking phone / regaining network,
   // immediately reconnect WebSocket and pull latest surface state so manual refresh is never needed.

@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, 
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { hostname, homedir } from "node:os";
 import { extname, join, resolve } from "node:path";
+import type { ServerWebSocket } from "bun";
 import { computeKeyId, getOrCreateLocalE2eeKey } from "../shared/e2ee";
 import {
   extractCloudflareAccessJwt,
@@ -21,6 +22,7 @@ import {
   getProviderCatalog,
   getSurfaceDetail,
   getVaultSessions,
+  invalidateDashboardCache,
   parseFeedItem,
 } from "./stateAggregator";
 import { parseTranscriptFile } from "./transcriptEngine";
@@ -354,6 +356,9 @@ export function isCsrfSafe(req: Request): boolean {
 
   const origin = req.headers.get("origin");
   if (origin) {
+    if (origin === "null" && secFetchSite === "same-origin") {
+      return true;
+    }
     try {
       const origUrl = new URL(origin);
       if (!isValidHostHeader(origUrl.host)) {
@@ -383,7 +388,7 @@ function withSecurityHeaders(
 ): Response {
   res.headers.set("X-Content-Type-Options", "nosniff");
   res.headers.set("X-Frame-Options", "DENY");
-  res.headers.set("Referrer-Policy", "no-referrer");
+  res.headers.set("Referrer-Policy", "same-origin");
   res.headers.set("X-Robots-Tag", "noindex, nofollow");
   res.headers.set("Cross-Origin-Opener-Policy", "same-origin");
   res.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
@@ -463,8 +468,12 @@ function renderAuthHtml(errorMessage?: string): string {
 </html>`;
 }
 
+function getWsBufferedAmount(ws: ServerWebSocket<WsClientData>): number {
+  return typeof ws.getBufferedAmount === "function" ? ws.getBufferedAmount() : 0;
+}
+
 export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
-  const wsClients = new Set<any>();
+  const wsClients = new Set<ServerWebSocket<WsClientData>>();
   const eventStream = new CmuxEventStream();
   eventStream.start();
 
@@ -501,7 +510,7 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
             const payload = JSON.stringify({ type: "dashboard", data: snapshot });
             for (const ws of wsClients) {
               try {
-                if (ws.bufferedAmount < 256 * 1024) ws.send(payload);
+                if (getWsBufferedAmount(ws) < 256 * 1024) ws.send(payload);
               } catch {
                 // ignore
               }
@@ -549,8 +558,9 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
 
   eventStream.onEvent((evt) => {
     if (evt.type === "ack" || evt.type === "heartbeat") return;
+    invalidateDashboardCache();
     triggerDashboardBroadcast();
-    if (evt.surface_id || evt.category === "agent" || evt.category === "hook") {
+    if (evt.surface_id || evt.category === "agent" || evt.category === "hook" || evt.category === "feed") {
       kickSurfacePollSoon(evt.surface_id, 80);
     }
   });
@@ -563,7 +573,7 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
     });
     for (const ws of wsClients) {
       try {
-        if (ws.bufferedAmount < 256 * 1024) ws.send(payload);
+        if (getWsBufferedAmount(ws) < 256 * 1024) ws.send(payload);
       } catch {}
     }
     triggerDashboardBroadcast();
@@ -574,6 +584,8 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
   let isRunning = true;
   let pollTimeout: any = null;
   let quickKickTimer: any = null;
+  let pendingKickAll = false;
+  let pendingKickSurfaceId: string | undefined = undefined;
   let lastAnyWatchedActive = false;
   const surfaceBoostUntil = new Map<string, number>();
   const transcriptWatchers = new Map<string, FSWatcher>();
@@ -614,7 +626,7 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
     const activeTranscriptPaths = new Set<string>();
 
     try {
-      const watchedMap = new Map<string, { workspaceId: string; surfaceId: string; limit: number; clients: any[] }>();
+      const watchedMap = new Map<string, { workspaceId: string; surfaceId: string; limit: number; clients: ServerWebSocket<WsClientData>[] }>();
       for (const ws of wsClients) {
         const data = ws.data as WsClientData;
         if (data?.watchedWorkspaceId && data?.watchedSurfaceId) {
@@ -652,7 +664,7 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
           const payload = JSON.stringify({ type: "surface_detail", data: detail });
           edgeSync.notifySurfaceDetail(detail);
           for (const ws of group.clients) {
-            if (ws.data.lastSurfaceHash !== hash && ws.bufferedAmount < 256 * 1024) {
+            if (ws.data.lastSurfaceHash !== hash && getWsBufferedAmount(ws) < 256 * 1024) {
               ws.data.lastSurfaceHash = hash;
               ws.send(payload);
             }
@@ -680,17 +692,36 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
     const delayMs = lastAnyWatchedActive ? 220 : 950;
     pollTimeout = setTimeout(async () => {
       pollTimeout = null;
-      await pollWatchedSurfacesOnce();
+      try {
+        await pollWatchedSurfacesOnce();
+      } catch {
+        // ignore transient poll failure
+      }
       scheduleNextPoll();
     }, delayMs);
   };
 
   const kickSurfacePollSoon = (surfaceId?: string, delayMs = 80) => {
     if (!isRunning || wsClients.size === 0) return;
-    if (quickKickTimer) return;
+    if (quickKickTimer) {
+      if (!surfaceId || (pendingKickSurfaceId && pendingKickSurfaceId !== surfaceId)) {
+        pendingKickAll = true;
+        pendingKickSurfaceId = undefined;
+      }
+      return;
+    }
+    pendingKickAll = !surfaceId;
+    pendingKickSurfaceId = surfaceId;
     quickKickTimer = setTimeout(async () => {
       quickKickTimer = null;
-      await pollWatchedSurfacesOnce(surfaceId);
+      const targetId = pendingKickAll ? undefined : pendingKickSurfaceId;
+      pendingKickAll = false;
+      pendingKickSurfaceId = undefined;
+      try {
+        await pollWatchedSurfacesOnce(targetId);
+      } catch {
+        // ignore transient kick poll failure
+      }
       scheduleNextPoll();
     }, delayMs);
   };
@@ -1562,13 +1593,22 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
             if (safeCmd) params.initial_command = safeCmd;
 
             const created = await cmuxRpc<any>("workspace.create", params, 4000);
-            const newWsId = created?.workspace_id || created?.workspace?.id;
+            const newWsId = created?.workspace_id || created?.workspace?.id || created?.id;
+            let newSurfaceId: string | undefined =
+              created?.surface_id || created?.surface?.id || created?.surfaces?.[0]?.id;
+            if (!newSurfaceId && newWsId) {
+              const sList = await cmuxRpc<any>("surface.list", { workspace_id: newWsId }, 1500).catch(() => null);
+              newSurfaceId = sList?.surfaces?.[0]?.id;
+            }
 
             if (initialPrompt && newWsId) {
               setTimeout(async () => {
                 try {
-                  const sList = await cmuxRpc<any>("surface.list", { workspace_id: newWsId });
-                  const firstSurf = sList?.surfaces?.[0]?.id;
+                  let firstSurf = newSurfaceId;
+                  if (!firstSurf) {
+                    const sList = await cmuxRpc<any>("surface.list", { workspace_id: newWsId });
+                    firstSurf = sList?.surfaces?.[0]?.id;
+                  }
                   if (firstSurf) {
                     const pasted = await cmuxRpc("terminal.paste", {
                       workspace_id: newWsId,
@@ -1595,8 +1635,15 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
               }, 2200);
             }
 
+            invalidateDashboardCache();
+            if (newSurfaceId) boostSurface(newSurfaceId, 20_000);
             triggerDashboardBroadcast();
-            return jsonResponse({ ok: true, data: created });
+            return jsonResponse({
+              ok: true,
+              workspaceId: newWsId,
+              surfaceId: newSurfaceId,
+              data: created,
+            });
           }
 
           if (action === "spawn_surface") {
@@ -1670,8 +1717,15 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
                 }, 2200);
               }
             }
+            invalidateDashboardCache();
+            if (newSurfaceId) boostSurface(newSurfaceId, 20_000);
             triggerDashboardBroadcast();
-            return jsonResponse({ ok: true, data: created });
+            return jsonResponse({
+              ok: true,
+              workspaceId,
+              surfaceId: newSurfaceId,
+              data: created,
+            });
           }
 
           // Native cmux Feed Replies (permissionRequest, question, exitPlan)
@@ -1684,7 +1738,8 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
               request_id: String(requestId),
               mode: safeMode,
             });
-            kickSurfacePollSoon(undefined, 150);
+            invalidateDashboardCache();
+            kickSurfacePollSoon(undefined, 100);
             triggerDashboardBroadcast();
             return jsonResponse({ ok: true, data: res });
           }
@@ -1698,7 +1753,8 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
               request_id: String(requestId),
               selections: selections.map((s: any) => String(s)),
             });
-            kickSurfacePollSoon(undefined, 150);
+            invalidateDashboardCache();
+            kickSurfacePollSoon(undefined, 100);
             triggerDashboardBroadcast();
             return jsonResponse({ ok: true, data: res });
           }
@@ -1714,7 +1770,8 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
               params.feedback = feedback.trim().slice(0, 4000);
             }
             const res = await cmuxRpc("feed.exit_plan.reply", params);
-            kickSurfacePollSoon(undefined, 150);
+            invalidateDashboardCache();
+            kickSurfacePollSoon(undefined, 100);
             triggerDashboardBroadcast();
             return jsonResponse({ ok: true, data: res });
           }

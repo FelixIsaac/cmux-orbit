@@ -1152,6 +1152,23 @@ async function _buildDashboardSnapshotInternal(): Promise<OrbitDashboardSnapshot
 let cachedDashboardSnapshot: OrbitDashboardSnapshot | null = null;
 let cachedDashboardTimestamp = 0;
 
+export function invalidateDashboardCache(): void {
+  cachedDashboard = null;
+  cachedDashboardTimestamp = 0;
+}
+
+export function resetStateCachesForTests(): void {
+  cachedDashboard = null;
+  dashboardInFlight = null;
+  cachedDashboardSnapshot = null;
+  cachedDashboardTimestamp = 0;
+  liveSidBySurfaceId.clear();
+  cachedVaultSessions = [];
+  lastVaultFetchMs = 0;
+  vaultRefreshInFlight = null;
+  cachedProviderCatalog = null;
+}
+
 const FULL_UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 
 /**
@@ -1377,13 +1394,6 @@ export async function getSurfaceDetail(
     }
   }
 
-  // Reflect fresher hook lifecycle right away instead of waiting for 2.5s dashboard cache
-  if (hookMeta?.lifecycle === "running" && surf.state === "idle") {
-    surf.state = "running";
-  } else if (hookMeta?.lifecycle === "needs_input") {
-    surf.state = "needs_input";
-  }
-
   // Match any pending native cmux Feed item for this surface or cwd
   const matchedFeedItem =
     (snapshot.feedItems || []).find(
@@ -1393,6 +1403,20 @@ export async function getSurfaceDetail(
           (effectiveSessionId && fi.workstreamId.includes(Buffer.from(effectiveSessionId).toString("base64"))) ||
           (fi.cwd && surf.cwd && fi.cwd === surf.cwd && fi.source.toLowerCase().includes(surf.agentKind)))
     ) || null;
+
+  // Reflect fresher hook lifecycle right away instead of waiting for 2.5s dashboard cache
+  if (hookMeta?.lifecycle === "running" && surf.state === "idle") {
+    surf.state = "running";
+  } else if (hookMeta?.lifecycle === "needs_input") {
+    surf.state = "needs_input";
+  } else if (
+    hookMeta?.lifecycle === "idle" &&
+    surf.state === "running" &&
+    !matchedFeedItem &&
+    analysis.prompt?.kind !== "busy"
+  ) {
+    surf.state = "idle";
+  }
 
   // Upgrade prompt state if native feed item or screenAnalyzer detected an interactive prompt
   if (matchedFeedItem) {

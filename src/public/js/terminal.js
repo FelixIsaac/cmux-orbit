@@ -159,8 +159,15 @@ export class TerminalController {
     const text = String(content || "");
     if (text === this.lastRendered) return;
     this.lastRendered = text;
+    const buf = this.term.buffer?.active;
+    const wasAtBottom = !buf || buf.viewportY >= buf.baseY;
+    const prevY = buf ? buf.viewportY : 0;
     this.term.reset();
-    this.term.write(text.replace(/\r?\n/g, "\r\n"));
+    this.term.write(text.replace(/\r?\n/g, "\r\n"), () => {
+      if (!wasAtBottom && this.term) {
+        this.term.scrollToLine(prevY);
+      }
+    });
   }
 
   dispose() {
