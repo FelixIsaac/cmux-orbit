@@ -104,55 +104,90 @@ export async function launchCdpBrowser(executablePath: string): Promise<CdpBrows
     "--disable-dev-shm-usage",
     "--disable-background-timer-throttling",
     "--disable-renderer-backgrounding",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-sync",
+    "--disable-background-networking",
+    "--disable-default-apps",
+    "--disable-component-update",
+    "--mute-audio",
+    "--disable-breakpad",
+    "--disable-crash-reporter",
+    "--metrics-recording-only",
+    "--password-store=basic",
+    "--use-mock-keychain",
+    "--remote-debugging-address=127.0.0.1",
     "--remote-debugging-port=0",
     `--user-data-dir=${userDataDir}`,
     "about:blank",
   ];
 
   const proc = Bun.spawn([executablePath, ...args], {
-    stdout: "pipe",
+    stdout: "ignore",
     stderr: "pipe",
   });
 
-  // Read stderr until DevTools WebSocket URL appears
-  const wsUrl = await new Promise<string>((resolve, reject) => {
-    const reader = proc.stderr.getReader();
-    const decoder = new TextDecoder();
-    let acc = "";
-    const timer = setTimeout(() => {
-      reject(new Error(`Timed out waiting for Chromium DevTools WS URL. Stderr:\n${acc}`));
-    }, 10_000);
-
-    (async () => {
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) {
-            clearTimeout(timer);
-            reject(new Error(`Chromium exited before emitting DevTools URL. Stderr:\n${acc}`));
-            break;
-          }
-          acc += decoder.decode(value, { stream: true });
-          const m = acc.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-          if (m?.[1]) {
-            clearTimeout(timer);
-            reader.releaseLock();
-            resolve(m[1]);
-            break;
-          }
+  let ws: WebSocket;
+  try {
+    // Read stderr until DevTools WebSocket URL appears, then keep draining stderr so Chrome never blocks on a full pipe.
+    const wsUrl = await new Promise<string>((resolve, reject) => {
+      const reader = proc.stderr.getReader();
+      const decoder = new TextDecoder();
+      let acc = "";
+      let resolved = false;
+      const timer = setTimeout(() => {
+        if (!resolved) {
+          reject(new Error(`Timed out waiting for Chromium DevTools WS URL. Stderr:\n${acc}`));
         }
-      } catch (err) {
-        clearTimeout(timer);
-        reject(err);
-      }
-    })();
-  });
+      }, 20_000);
 
-  const ws = new WebSocket(wsUrl);
-  await new Promise<void>((resolve, reject) => {
-    ws.addEventListener("open", () => resolve());
-    ws.addEventListener("error", (e) => reject(new Error(`CDP WS failed: ${String(e)}`)));
-  });
+      (async () => {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              clearTimeout(timer);
+              if (!resolved) {
+                reject(new Error(`Chromium exited before emitting DevTools URL. Stderr:\n${acc}`));
+              }
+              break;
+            }
+            if (!resolved) {
+              acc += decoder.decode(value, { stream: true });
+              const m = acc.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+              if (m?.[1]) {
+                resolved = true;
+                clearTimeout(timer);
+                resolve(m[1]);
+              }
+            }
+          }
+        } catch (err) {
+          clearTimeout(timer);
+          if (!resolved) reject(err);
+        } finally {
+          try {
+            reader.releaseLock();
+          } catch {}
+        }
+      })();
+    });
+
+    ws = new WebSocket(wsUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve());
+      ws.addEventListener("error", (e) => reject(new Error(`CDP WS failed: ${String(e)}`)));
+    });
+  } catch (err) {
+    try {
+      proc.kill();
+    } catch {}
+    try {
+      rmSync(userDataDir, { recursive: true, force: true });
+    } catch {}
+    throw err;
+  }
 
   let nextId = 1;
   const pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();

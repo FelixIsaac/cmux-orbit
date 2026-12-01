@@ -1,9 +1,11 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { getOrCreateOrbitAuthToken, mintPairingCode, startOrbitServer } from "../src/server/index";
 import { resetStateCachesForTests } from "../src/server/stateAggregator";
 import { clearTranscriptCacheForTests } from "../src/server/transcriptEngine";
 import { createMockCmuxServer } from "./helpers/mockCmux";
 import { findChromiumExecutable, launchCdpBrowser, type CdpBrowser } from "./helpers/cdpBrowser";
+
+setDefaultTimeout(30_000);
 
 const chromiumPath = findChromiumExecutable();
 
