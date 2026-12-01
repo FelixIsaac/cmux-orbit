@@ -594,6 +594,11 @@ describe("cmux-orbit E2E application workflows & UX", () => {
         const secretPrompt = "PRIVATE_E2E_PROMPT_SENTINEL_991";
         await page.type("#composer-input", secretPrompt);
         await page.pressEnter("#composer-input");
+        // Wait for send_prompt RPC ack before flushing batched telemetry
+        const waitAck = Date.now() + 4000;
+        while (!mockCmux.getSentInputs().some((i) => (i.text || "").includes(secretPrompt)) && Date.now() < waitAck) {
+          await page.waitForTimeout(25);
+        }
         mockCmux.appendTranscriptMessage(mockCmux.surfLongId, { role: "user", text: secretPrompt });
         mockCmux.appendTranscriptMessage(mockCmux.surfLongId, {
           role: "assistant",
@@ -603,15 +608,25 @@ describe("cmux-orbit E2E application workflows & UX", () => {
 
         await page.waitFor(`document.body.innerText.includes("E2E verified live telemetry reply.")`, 8000);
 
-        // Hide tab to flush batched telemetry immediately
-        await page.evaluate(`window.dispatchEvent(new Event("pagehide"))`);
-        await page.waitForTimeout(250);
-
-        const sumRes = await fetch(`${baseUrl}/api/telemetry/summary?hours=24`, {
-          headers: { "X-Orbit-Token": authToken },
-        });
-        expect(sumRes.status).toBe(200);
-        const summary = ((await sumRes.json()) as any).data;
+        // Flush telemetry (poll briefly so Linux CI slow timers/sendBeacon settle reliably)
+        let summary: any = null;
+        const sumDeadline = Date.now() + 4000;
+        while (Date.now() < sumDeadline) {
+          await page.evaluate(`window.dispatchEvent(new Event("pagehide"))`);
+          await page.waitForTimeout(150);
+          const sumRes = await fetch(`${baseUrl}/api/telemetry/summary?hours=24`, {
+            headers: { "X-Orbit-Token": authToken },
+          });
+          expect(sumRes.status).toBe(200);
+          summary = ((await sumRes.json()) as any).data;
+          if (
+            summary.crashes.count >= 1 &&
+            summary.workflows.promptsSent >= 1 &&
+            summary.latencies.streamRenderMs.count >= 1
+          ) {
+            break;
+          }
+        }
         expect(summary.crashes.count).toBeGreaterThanOrEqual(1);
         expect(summary.workflows.promptsSent).toBeGreaterThanOrEqual(1);
         expect(summary.latencies.streamRenderMs.count).toBeGreaterThanOrEqual(1);
@@ -629,6 +644,130 @@ describe("cmux-orbit E2E application workflows & UX", () => {
         await page.click('[data-open-modal="analytics"]');
         await page.waitFor(`document.body.innerText.includes("App Health & Analytics")`, 8000);
         await page.waitFor(`document.body.innerText.includes("Possible Crashes")`, 8000);
+
+        expect(page.consoleErrors).toEqual([]);
+        expect(page.pageErrors).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    }, 20_000);
+
+    test("Mobile (390x844) keeps multi-column tables readable (>=50px cells) and prevents dynamic content overflow", async () => {
+      const longPath = "/Users/example/Projects/super_long_nested_directory_name/components/SubmoduleControllerImplementationFile.ts";
+      const longUrl = "https://example.com/api/v1/workspaces/extremely_long_identifier_segment_without_spaces/resources/items?filter=active&sort=desc";
+      const wideCodeLine = "const verificationPayloadChecksumIdentifierValue = computeDeterministicSha256DigestAcrossConsolidatedSessionFrames(workspaceSnapshotBuffer, 1024);";
+
+      const mobileMd = [
+        "### Wide Benchmark Table",
+        "",
+        "| Provider | Model Name | Latency p50 | Latency p95 | Status | Notes |",
+        "| --- | --- | --- | --- | --- | --- |",
+        "| Claude | claude-sonnet-4 | 18ms | 44ms | Active | Works smoothly on mobile viewports |",
+        "| Codex | gpt-5-codex | 21ms | 52ms | Active | `" + longPath + "` |",
+        "",
+        "### Compact 2-Column Summary",
+        "",
+        "| Metric | Value |",
+        "| --- | --- |",
+        "| Build | Green |",
+        "| Coverage | Full |",
+        "",
+        "Inline file ref `" + longPath + "` and link [endpoint](" + longUrl + ").",
+        "",
+        "```ts",
+        wideCodeLine,
+        "```",
+      ].join("\n");
+
+      mockCmux.appendTranscriptMessage(mockCmux.surfSecondId, {
+        role: "user",
+        text: "Render wide tables and dynamic mobile content",
+      });
+      mockCmux.appendTranscriptMessage(mockCmux.surfSecondId, {
+        role: "assistant",
+        thinking: "Checking multi-column responsive layout and table wrapping across narrow viewports without collapsing columns to one character: " + longPath,
+        text: mobileMd,
+      });
+      mockCmux.setSurfaceState(mockCmux.surfSecondId, "idle");
+
+      const page = await browser!.newPage({
+        width: 390,
+        height: 844,
+        cookies: [{ name: "orbit_auth", value: authToken, url: baseUrl }],
+      });
+      try {
+        await page.goto(baseUrl + "/");
+        await page.waitFor(`Boolean(document.querySelector(".conn-dot.live"))`);
+        await page.click(`.surface-row[data-select-surface="${mockCmux.surfSecondId}"]`);
+        await page.waitFor(`document.querySelectorAll(".prose table").length >= 2`, 8000);
+        await page.waitForTimeout(150);
+
+        const layout = await page.evaluate(`(() => {
+          const docW = document.documentElement.scrollWidth;
+          const winW = window.innerWidth;
+          const stageBody = document.getElementById("stage-body");
+          const stageRect = stageBody.getBoundingClientRect();
+          const wraps = Array.from(document.querySelectorAll(".md-table-wrap"));
+          const tables = wraps.map((w) => {
+            const tbl = w.querySelector("table");
+            const cells = Array.from(tbl.querySelectorAll("th, td")).map((c) => Math.round(c.getBoundingClientRect().width));
+            const firstRow = tbl.querySelector("tr");
+            return {
+              wrapClientW: Math.round(w.clientWidth),
+              wrapRight: Math.round(w.getBoundingClientRect().right),
+              tableScrollW: Math.round(tbl.scrollWidth),
+              tableRectW: Math.round(tbl.getBoundingClientRect().width),
+              minCellW: Math.min(...cells),
+              colCount: firstRow ? firstRow.children.length : 0,
+            };
+          });
+
+          const codeBlock = document.querySelector(".md-code-block");
+          const pre = codeBlock ? codeBlock.querySelector("pre") : null;
+          const inlineCodeRight = Array.from(document.querySelectorAll(".prose p code"))
+            .reduce((max, el) => Math.max(max, Math.round(el.getBoundingClientRect().right)), 0);
+          const linkRight = Array.from(document.querySelectorAll(".prose p a"))
+            .reduce((max, el) => Math.max(max, Math.round(el.getBoundingClientRect().right)), 0);
+
+          return {
+            docW,
+            winW,
+            stageScrollW: Math.round(stageBody.scrollWidth),
+            stageClientW: Math.round(stageBody.clientWidth),
+            stageRight: Math.round(stageRect.right),
+            tableCount: wraps.length,
+            tables,
+            codeBlockW: codeBlock ? Math.round(codeBlock.getBoundingClientRect().width) : 0,
+            preClientW: pre ? Math.round(pre.clientWidth) : 0,
+            preScrollW: pre ? Math.round(pre.scrollWidth) : 0,
+            inlineCodeRight,
+            linkRight,
+          };
+        })()`);
+
+        expect(layout.docW).toBeLessThanOrEqual(layout.winW);
+        expect(layout.stageScrollW).toBeLessThanOrEqual(layout.stageClientW + 1);
+        expect(layout.tableCount).toBeGreaterThanOrEqual(2);
+
+        const wideTbl = layout.tables.find((t: any) => t.colCount === 6);
+        const narrowTbl = layout.tables.find((t: any) => t.colCount === 2);
+        expect(wideTbl).toBeTruthy();
+        expect(narrowTbl).toBeTruthy();
+
+        // Wide 6-column table scrolls cleanly inside .md-table-wrap with NO 1-char collapsed cells
+        expect(wideTbl.wrapClientW).toBeLessThanOrEqual(390);
+        expect(wideTbl.tableScrollW).toBeGreaterThan(wideTbl.wrapClientW);
+        expect(wideTbl.minCellW).toBeGreaterThanOrEqual(50);
+
+        // Narrow 2-column table expands to fill wrapper width cleanly
+        expect(narrowTbl.tableRectW).toBeGreaterThanOrEqual(narrowTbl.wrapClientW - 2);
+        expect(narrowTbl.minCellW).toBeGreaterThanOrEqual(50);
+
+        // Long inline code paths, URLs, and code blocks never push page wider than viewport
+        expect(layout.inlineCodeRight).toBeLessThanOrEqual(layout.stageRight + 1);
+        expect(layout.linkRight).toBeLessThanOrEqual(layout.stageRight + 1);
+        expect(layout.codeBlockW).toBeLessThanOrEqual(layout.stageClientW + 1);
+        expect(layout.preScrollW).toBeGreaterThan(layout.preClientW);
 
         expect(page.consoleErrors).toEqual([]);
         expect(page.pageErrors).toEqual([]);

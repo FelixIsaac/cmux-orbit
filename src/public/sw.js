@@ -1,4 +1,4 @@
-const CACHE_NAME = "cmux-orbit-v8";
+const CACHE_NAME = "cmux-orbit-v9";
 const STATIC_ASSETS = [
   "/",
   "/index.html",

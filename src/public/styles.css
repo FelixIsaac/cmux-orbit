@@ -785,6 +785,8 @@ a:hover {
   position: relative;
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
 }
@@ -792,6 +794,9 @@ a:hover {
 .stage-body {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   position: relative;
@@ -855,6 +860,8 @@ a:hover {
 
 .stream-wrap {
   max-width: 780px;
+  width: 100%;
+  min-width: 0;
   margin: 0 auto;
   padding: 20px 24px 32px;
   display: flex;
@@ -871,6 +878,8 @@ a:hover {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .turn-user {
@@ -882,15 +891,19 @@ a:hover {
 
 .turn-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .turn-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   font-size: 12px;
   color: var(--ink-muted);
 }
@@ -943,6 +956,8 @@ a:hover {
 .disclosure {
   border-left: 2px solid var(--border);
   padding-left: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .disclosure.disclosure-live {
@@ -954,6 +969,7 @@ a:hover {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   font-size: 12.5px;
   color: var(--ink-muted);
   cursor: pointer;
@@ -976,6 +992,7 @@ a:hover {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex-shrink: 0;
 }
 
 .disclosure-status-dot {
@@ -1000,6 +1017,7 @@ a:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
   flex: 1;
+  min-width: 0;
 }
 
 .disclosure-body {
@@ -1123,7 +1141,17 @@ a:hover {
   font-size: 15px;
   line-height: 1.68;
   color: var(--ink);
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
 }
 
 .prose > *:first-child {
@@ -1193,6 +1221,8 @@ a:hover {
   border-radius: 5px;
   background: var(--bg-code);
   border: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .prose code.md-file-ref {
@@ -1208,6 +1238,8 @@ a:hover {
   border: 1px solid var(--border);
   background: var(--bg-code);
   overflow: hidden;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .md-code-bar {
@@ -1246,6 +1278,8 @@ a:hover {
   margin: 0;
   padding: 12px 14px;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  max-width: 100%;
   font-size: 12.8px;
   line-height: 1.55;
 }
@@ -1255,27 +1289,73 @@ a:hover {
   border: none;
   background: transparent;
   font-size: inherit;
+  overflow-wrap: normal;
+  word-break: normal;
+  white-space: pre;
+}
+
+.md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  margin: 1em 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
 }
 
 .prose table {
-  width: 100%;
+  display: table;
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
-  margin: 1em 0;
+  margin: 0;
   font-size: 13.5px;
-  display: block;
-  overflow-x: auto;
+  table-layout: auto;
 }
 
 .prose th,
 .prose td {
-  padding: 7px 11px;
+  padding: 8px 12px;
   border: 1px solid var(--border);
   text-align: left;
+  vertical-align: top;
+  word-break: normal;
+  overflow-wrap: break-word;
+  min-width: 84px;
+  max-width: 300px;
 }
 
 .prose th {
   background: var(--bg-sidebar);
   font-weight: 600;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+.prose td code {
+  overflow-wrap: anywhere;
+}
+
+.md-table-wrap table tr:first-child th,
+.md-table-wrap table tr:first-child td {
+  border-top: none;
+}
+
+.md-table-wrap table tr:last-child td,
+.md-table-wrap table tr:last-child th {
+  border-bottom: none;
+}
+
+.md-table-wrap table th:first-child,
+.md-table-wrap table td:first-child {
+  border-left: none;
+}
+
+.md-table-wrap table th:last-child,
+.md-table-wrap table td:last-child {
+  border-right: none;
 }
 
 .md-inline-img {
@@ -1298,6 +1378,8 @@ a:hover {
 
 .feed-card {
   max-width: 780px;
+  width: 100%;
+  min-width: 0;
   margin: 0 auto;
   padding: 14px 16px;
   border-radius: 10px;
@@ -1675,6 +1757,8 @@ a:hover {
 
 .subview-wrap {
   max-width: 840px;
+  width: 100%;
+  min-width: 0;
   margin: 0 auto;
   padding: 18px 24px 36px;
   display: flex;
@@ -1760,6 +1844,8 @@ a:hover {
   border-radius: 9px;
   background: var(--bg-surface);
   overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .diff-file-head {
@@ -1877,6 +1963,8 @@ a:hover {
 
 .page-wrap {
   max-width: 820px;
+  width: 100%;
+  min-width: 0;
   margin: 0 auto;
   padding: 22px 24px 44px;
   display: flex;
@@ -2370,6 +2458,18 @@ button[data-busy="1"] {
   .icon-btn {
     width: 36px;
     height: 36px;
+  }
+
+  .prose th,
+  .prose td {
+    padding: 7px 10px;
+    font-size: 13px;
+    min-width: 72px;
+    max-width: 240px;
+  }
+
+  .analytics-row {
+    flex-wrap: wrap;
   }
 }
 

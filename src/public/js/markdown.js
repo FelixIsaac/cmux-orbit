@@ -177,6 +177,15 @@ export function renderMarkdown(rawText, { addHeadingIds = false, linkifyFiles = 
     wrap.appendChild(pre);
   });
 
+  // Wrap Markdown tables in a scrollable container so multi-column tables never collapse on narrow phones
+  tpl.content.querySelectorAll("table").forEach((table) => {
+    if (table.parentNode?.classList?.contains("md-table-wrap")) return;
+    const wrap = document.createElement("div");
+    wrap.className = "md-table-wrap";
+    table.parentNode.insertBefore(wrap, table);
+    wrap.appendChild(table);
+  });
+
   // Enhance inline code file paths into clickable file links
   if (linkifyFiles) {
     tpl.content.querySelectorAll("code").forEach((code) => {
