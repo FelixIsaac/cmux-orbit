@@ -678,3 +678,144 @@ export function renderLightboxModal(src) {
     </div>
   `;
 }
+
+function fmtLatVal(val, unit = "ms") {
+  return val > 0 ? `${val}${unit}` : "—";
+}
+
+function fmtPair(stat, unit = "ms") {
+  if (!stat || stat.count === 0) return "—";
+  return `${stat.p50}${unit} / ${stat.p95}${unit}`;
+}
+
+export function renderAnalyticsModal(state) {
+  const an = state.analytics || { loading: false, hours: 24, summary: null, error: "" };
+  const s = an.summary;
+  const lat = s?.latencies || {};
+  const devEntries = s ? Object.entries(s.devices || {}) : [];
+
+  return `
+    <div class="scrim center" data-close-modal>
+      <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-label="App Health & Analytics">
+        <div class="modal-head">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="modal-title">App Health & Analytics</span>
+            <span class="badge-chip">Local JSONL</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <div class="segmented">
+              ${[6, 24, 168].map((h) => `
+                <button type="button" class="seg-btn ${an.hours === h ? "active" : ""}" data-analytics-hours="${h}">${h === 168 ? "7d" : `${h}h`}</button>
+              `).join("")}
+            </div>
+            <button type="button" class="icon-btn" data-close-modal aria-label="Close">${icon("x", 16)}</button>
+          </div>
+        </div>
+
+        <div class="modal-body" style="gap:16px;">
+          ${an.loading && !s ? `
+            <div class="empty-state"><p>Loading telemetry summary…</p></div>
+          ` : an.error ? `
+            <div class="empty-state"><h3>Could not load analytics</h3><p>${escapeHtml(an.error)}</p></div>
+          ` : !s ? `
+            <div class="empty-state"><p>No telemetry recorded yet.</p></div>
+          ` : `
+            <div class="analytics-kpi-grid">
+              <div class="analytics-kpi">
+                <div class="analytics-kpi-label">Sessions</div>
+                <div class="analytics-kpi-val tabular">${s.uniqueSessions}</div>
+                <div class="analytics-kpi-sub">${s.totalEvents} events (${s.windowHours}h)</div>
+              </div>
+              <div class="analytics-kpi ${s.crashes.count > 0 ? "danger" : ""}">
+                <div class="analytics-kpi-label">Possible Crashes</div>
+                <div class="analytics-kpi-val tabular">${s.crashes.count}</div>
+                <div class="analytics-kpi-sub">Unclean Safari / tab exits</div>
+              </div>
+              <div class="analytics-kpi ${s.errors.count > 0 ? "warn" : ""}">
+                <div class="analytics-kpi-label">JS Errors</div>
+                <div class="analytics-kpi-val tabular">${s.errors.count}</div>
+                <div class="analytics-kpi-sub">${s.ws.disconnects} WS drops · ${s.ws.fallbackSyncs} fallbacks</div>
+              </div>
+              <div class="analytics-kpi">
+                <div class="analytics-kpi-label">Send → Ack (p50/p95)</div>
+                <div class="analytics-kpi-val tabular">${fmtPair(lat.sendToAckMs)}</div>
+                <div class="analytics-kpi-sub">Live first: ${fmtPair(lat.sendToFirstUpdateMs)}</div>
+              </div>
+              <div class="analytics-kpi">
+                <div class="analytics-kpi-label">Stream Render (p50/p95)</div>
+                <div class="analytics-kpi-val tabular">${fmtPair(lat.streamRenderMs)}</div>
+                <div class="analytics-kpi-sub">Max ${fmtLatVal(lat.streamRenderMs?.max)} · ${lat.frameStallMs?.count || 0} stalls</div>
+              </div>
+              <div class="analytics-kpi">
+                <div class="analytics-kpi-label">Payload Size (p50/p95)</div>
+                <div class="analytics-kpi-val tabular">${fmtPair(lat.payloadKB, " KB")}</div>
+                <div class="analytics-kpi-sub">Max ${fmtLatVal(lat.payloadKB?.max, " KB")}</div>
+              </div>
+            </div>
+
+            <section>
+              <div class="section-label">Devices & Workflows</div>
+              <div class="kv-grid">
+                <div class="kv-cell">
+                  <div class="kv-label">Devices</div>
+                  <div class="kv-val">${escapeHtml(devEntries.map(([k, v]) => `${k}: ${v}`).join(", ") || "—")}</div>
+                </div>
+                <div class="kv-cell">
+                  <div class="kv-label">Prompts</div>
+                  <div class="kv-val tabular">${s.workflows.promptsSent} sent (${s.workflows.promptsFailed} failed)</div>
+                </div>
+                <div class="kv-cell">
+                  <div class="kv-label">Navigation</div>
+                  <div class="kv-val tabular">${s.workflows.surfaceSwitches} switches · ${s.workflows.loadEarlier} earlier · ${s.workflows.jumpToLatest} jump</div>
+                </div>
+                <div class="kv-cell">
+                  <div class="kv-label">Done Latency (p50/p95)</div>
+                  <div class="kv-val tabular">${fmtPair(lat.sendToDoneMs)}</div>
+                </div>
+              </div>
+            </section>
+
+            ${s.crashes.recent.length > 0 ? `
+              <section>
+                <div class="section-label">Recent Possible Crash Breadcrumbs</div>
+                <div class="analytics-list">
+                  ${s.crashes.recent.slice(0, 6).map((c) => `
+                    <div class="analytics-row">
+                      <span class="analytics-badge-err">CRASH</span>
+                      <span class="mono" style="font-size:11.5px;">${escapeHtml(c.device || "?")} ${escapeHtml(c.viewport || "")}</span>
+                      <span style="font-size:12px;color:var(--ink-secondary);">last=${escapeHtml(String(c.data?.lastAction || "?"))} · turns=${escapeHtml(String(c.data?.lastTurnCount ?? "?"))} · ${escapeHtml(String(c.data?.lastPayloadKB ?? "?"))} KB · ${escapeHtml(String(c.data?.lastRenderMs ?? "?"))} ms</span>
+                      <span class="tabular" style="margin-left:auto;font-size:11px;color:var(--ink-muted);">${escapeHtml(formatRelativeTime(c.ts))}</span>
+                    </div>
+                  `).join("")}
+                </div>
+              </section>
+            ` : ""}
+
+            ${s.errors.top.length > 0 ? `
+              <section>
+                <div class="section-label">Top Client Errors</div>
+                <div class="analytics-list">
+                  ${s.errors.top.slice(0, 6).map((e) => `
+                    <div class="analytics-row">
+                      <span class="badge-chip tabular">${e.count}×</span>
+                      <span class="mono" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(e.message)}</span>
+                      <span class="tabular" style="margin-left:auto;font-size:11px;color:var(--ink-muted);">${escapeHtml(formatRelativeTime(e.lastSeen))}</span>
+                    </div>
+                  `).join("")}
+                </div>
+              </section>
+            ` : ""}
+          `}
+        </div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-sm" data-analytics-clear>${icon("trash", 13)} Clear Log</button>
+          <div style="display:flex;gap:8px;margin-left:auto;">
+            <button type="button" class="btn btn-sm" data-analytics-copy>${icon("copy", 13)} Copy Report</button>
+            <button type="button" class="btn btn-accent btn-sm" data-analytics-refresh>${icon("refresh", 13)} Refresh</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}

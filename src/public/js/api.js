@@ -118,9 +118,10 @@ export async function uploadFile(file) {
 }
 
 export class OrbitSocket {
-  constructor(onMessage, onConnectionChange) {
+  constructor(onMessage, onConnectionChange, onLifecycle) {
     this.onMessage = onMessage;
     this.onConnectionChange = onConnectionChange;
+    this.onLifecycle = onLifecycle;
     this.ws = null;
     this.reconnectTimer = null;
     this.heartbeatTimer = null;
@@ -153,6 +154,7 @@ export class OrbitSocket {
     this.ws.addEventListener("open", () => {
       this.reconnectDelay = 1000;
       this.startHeartbeat();
+      this.onLifecycle?.("open");
       this.onConnectionChange?.(true);
       if (this.currentWatch) {
         this.send({ type: "watch", ...this.currentWatch });
@@ -162,6 +164,7 @@ export class OrbitSocket {
     this.ws.addEventListener("message", (evt) => {
       this.lastMessageAt = Date.now();
       try {
+        const rawLen = typeof evt.data === "string" ? evt.data.length : 0;
         const msg = JSON.parse(evt.data);
         if (msg.type === "pong") {
           if (this.pongTimeout) {
@@ -170,12 +173,16 @@ export class OrbitSocket {
           }
           return;
         }
+        if (msg.type === "surface_detail" && rawLen > 0) {
+          msg._payloadKB = Math.round((rawLen / 1024) * 10) / 10;
+        }
         this.onMessage?.(msg);
       } catch {}
     });
 
-    this.ws.addEventListener("close", () => {
+    this.ws.addEventListener("close", (ev) => {
       this.stopHeartbeat();
+      this.onLifecycle?.("close", { code: ev?.code || 0 });
       this.onConnectionChange?.(false);
       this.scheduleReconnect();
     });
@@ -254,6 +261,7 @@ export class OrbitSocket {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.reconnectDelay = Math.min(6000, Math.round(this.reconnectDelay * 1.4));
+      this.onLifecycle?.("reconnect", { delayMs: this.reconnectDelay });
       this.connect();
     }, this.reconnectDelay);
   }

@@ -14,6 +14,7 @@
     "typecheck": "tsc --noEmit",
     "build:native": "cd native && swift build",
     "doctor": "bun ./bin/cmux-orbit doctor",
+    "telemetry": "bun ./bin/cmux-orbit telemetry",
     "logs": "bun ./bin/cmux-orbit logs",
     "clean:media": "bun ./bin/cmux-orbit clean-media",
     "daemon:install": "bash scripts/install-launchd.sh",

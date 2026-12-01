@@ -37,6 +37,7 @@ const PATHS = {
   play: `<path d="M7 5.5v13l11-6.5-11-6.5Z"/>`,
   sleep: `<path d="M4 7h6l-6 6h6"/><path d="M13 11h7l-7 7h7"/>`,
   shield: `<path d="M12 3 4.5 6.2v5.4c0 4.6 3.2 8.7 7.5 9.9 4.3-1.2 7.5-5.3 7.5-9.9V6.2L12 3Z"/><path d="m9.5 12 1.8 1.8 3.5-3.6"/>`,
+  activity: `<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>`,
 };
 
 export function icon(name, size = 16, cls = "") {

@@ -1,4 +1,4 @@
-const CACHE_NAME = "cmux-orbit-v7";
+const CACHE_NAME = "cmux-orbit-v8";
 const STATIC_ASSETS = [
   "/",
   "/index.html",
@@ -13,6 +13,7 @@ const STATIC_ASSETS = [
   "/js/icons.js",
   "/js/markdown.js",
   "/js/terminal.js",
+  "/js/telemetry.js",
 ];
 
 self.addEventListener("install", (event) => {

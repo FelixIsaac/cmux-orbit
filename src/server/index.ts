@@ -25,6 +25,7 @@ import {
   invalidateDashboardCache,
   parseFeedItem,
 } from "./stateAggregator";
+import { clearTelemetry, getTelemetrySummary, ingestTelemetryBatch, recordServerWsPush } from "./telemetryStore";
 import { parseTranscriptFile } from "./transcriptEngine";
 import {
   escapeShellArg,
@@ -661,10 +662,14 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
             }
           }
 
-          const payload = JSON.stringify({ type: "surface_detail", data: detail });
           edgeSync.notifySurfaceDetail(detail);
-          for (const ws of group.clients) {
-            if (ws.data.lastSurfaceHash !== hash && getWsBufferedAmount(ws) < 256 * 1024) {
+          const targets = group.clients.filter(
+            (ws) => ws.data.lastSurfaceHash !== hash && getWsBufferedAmount(ws) < 256 * 1024
+          );
+          if (targets.length > 0) {
+            const payload = JSON.stringify({ type: "surface_detail", data: detail });
+            recordServerWsPush(payload.length, detail.messages?.length || 0);
+            for (const ws of targets) {
               ws.data.lastSurfaceHash = hash;
               ws.send(payload);
             }
@@ -689,7 +694,7 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
   const scheduleNextPoll = () => {
     if (!isRunning) return;
     if (pollTimeout) clearTimeout(pollTimeout);
-    const delayMs = lastAnyWatchedActive ? 220 : 950;
+    const delayMs = lastAnyWatchedActive ? 380 : 950;
     pollTimeout = setTimeout(async () => {
       pollTimeout = null;
       try {
@@ -701,7 +706,7 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
     }, delayMs);
   };
 
-  const kickSurfacePollSoon = (surfaceId?: string, delayMs = 80) => {
+  const kickSurfacePollSoon = (surfaceId?: string, delayMs = 150) => {
     if (!isRunning || wsClients.size === 0) return;
     if (quickKickTimer) {
       if (!surfaceId || (pendingKickSurfaceId && pendingKickSurfaceId !== surfaceId)) {
@@ -730,7 +735,7 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
     if (!surfaceId) return;
     surfaceBoostUntil.set(surfaceId, Date.now() + durationMs);
     lastAnyWatchedActive = true;
-    kickSurfacePollSoon(surfaceId, 120);
+    kickSurfacePollSoon(surfaceId, 180);
   };
 
   scheduleNextPoll();
@@ -951,6 +956,38 @@ export function startOrbitServer(port = Number(process.env.PORT || 4400)) {
           socketPath: resolveCmuxSocketPath(),
           timestamp: new Date().toISOString(),
         });
+      }
+
+      if (pathname === "/api/telemetry" && req.method === "POST") {
+        if (!isCsrfSafe(req)) {
+          return jsonResponse({ ok: false, error: "Forbidden cross-origin telemetry request" }, 403, undefined, isHttps);
+        }
+        try {
+          const raw = await req.text();
+          if (raw.length > 64 * 1024) {
+            return jsonResponse({ ok: false, error: "Telemetry batch exceeds 64 KB limit" }, 413, undefined, isHttps);
+          }
+          const parsed = raw ? JSON.parse(raw) : {};
+          const result = ingestTelemetryBatch(parsed, {
+            userAgent: req.headers.get("user-agent") || undefined,
+          });
+          return jsonResponse({ ok: true, data: result }, 200, undefined, isHttps);
+        } catch {
+          return jsonResponse({ ok: false, error: "Invalid telemetry JSON" }, 400, undefined, isHttps);
+        }
+      }
+
+      if (pathname === "/api/telemetry/summary" && req.method === "GET") {
+        const hours = Number(url.searchParams.get("hours") || 24);
+        return jsonResponse({ ok: true, data: getTelemetrySummary(hours) }, 200, undefined, isHttps);
+      }
+
+      if (pathname === "/api/telemetry/clear" && req.method === "POST") {
+        if (!isCsrfSafe(req)) {
+          return jsonResponse({ ok: false, error: "Forbidden cross-origin telemetry request" }, 403, undefined, isHttps);
+        }
+        clearTelemetry();
+        return jsonResponse({ ok: true }, 200, undefined, isHttps);
       }
 
       if (pathname === "/api/dashboard" && req.method === "GET") {

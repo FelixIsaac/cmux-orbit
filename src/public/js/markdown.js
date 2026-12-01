@@ -108,13 +108,26 @@ function sanitizeRenderedHtml(html) {
   return tpl;
 }
 
+const MAX_MD_CACHE = 160;
+const mdCache = new Map();
+
 export function renderMarkdown(rawText, { addHeadingIds = false, linkifyFiles = true } = {}) {
   if (!rawText) return "";
   ensureMarked();
 
-  let src = String(rawText);
+  const src = String(rawText);
+  const canCache = src.length <= 24_000;
+  const cacheKey = canCache ? `${addHeadingIds ? 1 : 0}:${linkifyFiles ? 1 : 0}:${src}` : "";
+  if (canCache && mdCache.has(cacheKey)) {
+    const cached = mdCache.get(cacheKey);
+    mdCache.delete(cacheKey);
+    mdCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  let processed = src;
   // Render absolute local image references neatly via /api/media
-  src = src.replace(IMAGE_PATH_RE, (full) => {
+  processed = processed.replace(IMAGE_PATH_RE, (full) => {
     if (full.includes("/api/media")) return full;
     return `![image](/api/media?path=${encodeURIComponent(full)})`;
   });
@@ -122,14 +135,14 @@ export function renderMarkdown(rawText, { addHeadingIds = false, linkifyFiles = 
   let html = "";
   try {
     if (typeof window.marked?.parse === "function") {
-      html = window.marked.parse(src);
+      html = window.marked.parse(processed);
     } else if (typeof window.marked === "function") {
-      html = window.marked(src);
+      html = window.marked(processed);
     } else {
-      html = `<p>${escapeHtml(src).replace(/\n/g, "<br>")}</p>`;
+      html = `<p>${escapeHtml(processed).replace(/\n/g, "<br>")}</p>`;
     }
   } catch {
-    html = `<pre>${escapeHtml(src)}</pre>`;
+    html = `<pre>${escapeHtml(processed)}</pre>`;
   }
 
   const tpl = sanitizeRenderedHtml(html);
@@ -189,7 +202,15 @@ export function renderMarkdown(rawText, { addHeadingIds = false, linkifyFiles = 
 
   const div = document.createElement("div");
   div.appendChild(tpl.content);
-  return div.innerHTML;
+  const out = div.innerHTML;
+  if (canCache) {
+    mdCache.set(cacheKey, out);
+    if (mdCache.size > MAX_MD_CACHE) {
+      const oldestKey = mdCache.keys().next().value;
+      if (oldestKey !== undefined) mdCache.delete(oldestKey);
+    }
+  }
+  return out;
 }
 
 export function extractInlineFileMentions(text) {

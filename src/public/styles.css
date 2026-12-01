@@ -2400,3 +2400,88 @@ button[data-busy="1"] {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* App Health & Analytics Modal */
+.modal-card.modal-wide {
+  max-width: 720px;
+}
+
+.analytics-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .analytics-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.analytics-kpi {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.analytics-kpi.danger {
+  border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+}
+
+.analytics-kpi.warn {
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--border));
+}
+
+.analytics-kpi-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.analytics-kpi-val {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: -0.02em;
+}
+
+.analytics-kpi-sub {
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.analytics-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.analytics-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.analytics-row:last-child {
+  border-bottom: none;
+}
+
+.analytics-badge-err {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--red) 16%, transparent);
+  color: var(--red);
+  flex-shrink: 0;
+}

@@ -1,9 +1,20 @@
 import { apiAction, apiGet, ensureCookieSession, getAuthStatus, initAuthFromUrl, logoutOrbit, OrbitSocket, uploadFile } from "./api.js";
 import { icon, providerAbbr, providerLabel } from "./icons.js";
 import { escapeHtml, extractHeadings, formatRelativeTime, renderMarkdown, shortPath } from "./markdown.js";
+import {
+  initTelemetry,
+  markPromptAck,
+  markPromptDone,
+  markPromptFirstUpdate,
+  recordStreamRender,
+  setBreadcrumb,
+  startPromptTrace,
+  track,
+} from "./telemetry.js";
 import { TerminalController } from "./terminal.js";
 import {
   renderAgentMessageModal,
+  renderAnalyticsModal,
   renderFeedCardHtml,
   renderInboxPage,
   renderInspectorDrawer,
@@ -15,6 +26,10 @@ import {
 } from "./views.js";
 
 initAuthFromUrl();
+
+function defaultMessageLimit() {
+  return window.innerWidth < 920 ? 24 : 40;
+}
 
 const state = {
   wsConnected: false,
@@ -35,8 +50,9 @@ const state = {
   selectedSurfaceId: null,
   surfaceDetail: null,
   surfaceMode: "stream", // stream | docs | diff | cli | browser
-  messageLimit: 40,
+  messageLimit: defaultMessageLimit(),
   lastStreamSig: "",
+  lastDetailPayloadKB: 0,
   lastFeedSig: "",
   lastSidebarSig: "",
   lastHeaderSig: "",
@@ -102,8 +118,14 @@ const state = {
   },
 
   // Modals & Inspector
-  modal: null, // null | "spawn" | "inspector" | "agent-msg" | "lightbox"
+  modal: null, // null | "spawn" | "inspector" | "agent-msg" | "lightbox" | "analytics"
   lightboxSrc: "",
+  analytics: {
+    loading: false,
+    hours: 24,
+    summary: null,
+    error: "",
+  },
   inspector: {
     statusLane: "auto",
     todos: [],
@@ -334,6 +356,9 @@ function renderSidebarHeader() {
         <span class="conn-dot ${dotCls}" title="${dotCls === "live" ? "Connected to cmux" : "Disconnected"}"></span>
       </div>
       <div class="sidebar-actions">
+        <button type="button" class="icon-btn" title="App Health & Analytics" data-open-modal="analytics">
+          ${icon("activity", 15)}
+        </button>
         <button type="button" class="icon-btn ${auth?.e2eeKeyId ? "active" : ""}" title="${escapeHtml(authLabel)}" data-security-info="${isRemoteAuth ? "remote" : "local"}">
           ${icon("shield", 15)}
         </button>
@@ -887,7 +912,7 @@ function getLivePhaseLabel(liveStream, providerName, hasPending) {
   return `${providerName} is working…`;
 }
 
-function renderStreamContent(detail) {
+function buildStreamItems(detail) {
   const messages = detail.messages || [];
   const surface = detail.surface;
   const live = detail.liveStream || null;
@@ -897,7 +922,7 @@ function renderStreamContent(detail) {
 
   if (messages.length === 0 && !pendingActive && !live?.thinking && !live?.text) {
     const fallbackText = detail.liveProseSnippet || detail.cleanTerminalText || "";
-    return `
+    const emptyHtml = `
       <div class="stream-wrap" data-surface-id="${escapeHtml(surface.id)}">
         ${fallbackText ? `
           <div class="live-status-row" data-stream-part="live-footer" data-turn-sig="${escapeHtml(String(fallbackText.length))}">
@@ -914,14 +939,31 @@ function renderStreamContent(detail) {
         `}
       </div>
     `;
+    return { isEmpty: true, surfaceId: surface.id, emptyHtml, items: [] };
   }
 
   const lastMsg = messages[messages.length - 1];
   const lastIsAssistant = Boolean(lastMsg && lastMsg.role === "assistant" && !pendingActive);
   let renderedLiveThinking = false;
   let renderedLiveText = false;
+  const items = [];
 
-  const turnsHtml = messages.map((msg, idx) => {
+  if (detail.hasEarlierMessages) {
+    const earlierRemaining = Math.max(0, (detail.totalMessageCount || 0) - messages.length);
+    const earlierSig = String(earlierRemaining);
+    items.push({
+      key: "load-earlier",
+      sig: earlierSig,
+      isTurn: false,
+      renderHtml: () => `
+        <div class="load-earlier-row" data-stream-part="load-earlier" data-turn-sig="${escapeHtml(earlierSig)}">
+          <button type="button" class="btn btn-sm" data-load-earlier>Load earlier turns (${earlierRemaining} more)</button>
+        </div>
+      `,
+    });
+  }
+
+  messages.forEach((msg, idx) => {
     const isUser = msg.role === "user";
     const msgKey = msg.id || `m-${idx}`;
     const thinkKey = `think:${msgKey}`;
@@ -949,89 +991,105 @@ function renderStreamContent(detail) {
 
     const isActivelyThinking = isLiveAssistant && (live?.phase === "thinking" || (!displayText && Boolean(displayThinking)));
     const thinkOpen = state.openDisclosures.has(thinkKey) || (isLiveAssistant && !state.closedDisclosures.has(thinkKey));
+    const toolSig = tools.map((t, tIdx) => {
+      const tKey = `tool:${msgKey}:${t.id || tIdx}`;
+      return `${t.id || ""}:${t.status || ""}:${t.output?.length || 0}:${state.openDisclosures.has(tKey) ? 1 : 0}`;
+    }).join(",");
     const turnSig = [
       msgKey,
       displayText.length,
       displayText.slice(-32),
       displayThinking.length,
       displayThinking.slice(-32),
-      tools.map((t) => `${t.id || ""}:${t.status || ""}:${t.output?.length || 0}`).join(","),
+      toolSig,
       isLiveAssistant ? `live:${live?.phase || ""}:${live?.statusText || ""}` : "settled",
       thinkOpen ? "1" : "0",
     ].join("|");
 
-    return `
-      <article class="turn ${isUser ? "turn-user" : ""}" data-turn-key="${escapeHtml(msgKey)}" data-turn-sig="${escapeHtml(turnSig)}">
-        <div class="turn-head">
-          <div class="turn-meta">
-            <span class="turn-author">${isUser ? "You" : escapeHtml(provName)}</span>
-            ${msg.model ? `<span class="mono" style="font-size:11px;">${escapeHtml(msg.model)}</span>` : ""}
-            ${msg.timestamp ? `<span class="tabular">${escapeHtml(formatRelativeTime(msg.timestamp))}</span>` : ""}
+    items.push({
+      key: msgKey,
+      sig: turnSig,
+      isTurn: true,
+      renderHtml: () => `
+        <article class="turn ${isUser ? "turn-user" : ""}" data-turn-key="${escapeHtml(msgKey)}" data-turn-sig="${escapeHtml(turnSig)}">
+          <div class="turn-head">
+            <div class="turn-meta">
+              <span class="turn-author">${isUser ? "You" : escapeHtml(provName)}</span>
+              ${msg.model ? `<span class="mono" style="font-size:11px;">${escapeHtml(msg.model)}</span>` : ""}
+              ${msg.timestamp ? `<span class="tabular">${escapeHtml(formatRelativeTime(msg.timestamp))}</span>` : ""}
+            </div>
+            <div class="turn-actions">
+              <button type="button" class="turn-action-btn" data-copy-turn="${idx}" title="Copy Markdown">${icon("copy", 12)} Copy</button>
+              <button type="button" class="turn-action-btn" data-share-turn="${idx}" title="Share">${icon("share", 12)} Share</button>
+              <button type="button" class="turn-action-btn" data-relay-turn="${idx}" title="Relay to another provider">${icon("relay", 12)} Relay</button>
+            </div>
           </div>
-          <div class="turn-actions">
-            <button type="button" class="turn-action-btn" data-copy-turn="${idx}" title="Copy Markdown">${icon("copy", 12)} Copy</button>
-            <button type="button" class="turn-action-btn" data-share-turn="${idx}" title="Share">${icon("share", 12)} Share</button>
-            <button type="button" class="turn-action-btn" data-relay-turn="${idx}" title="Relay to another provider">${icon("relay", 12)} Relay</button>
+
+          ${displayThinking ? `
+            <div class="disclosure-list">
+              <details class="disclosure disclosure-thinking ${isActivelyThinking ? "disclosure-live" : ""}" data-disclosure-key="${escapeHtml(thinkKey)}" ${thinkOpen ? "open" : ""}>
+                <summary>
+                  <span class="disclosure-name">
+                    ${isActivelyThinking ? `<span class="disclosure-status-dot running"></span>` : ""}
+                    <span>${isActivelyThinking ? "Thinking…" : "Thinking"}</span>
+                  </span>
+                  <span class="disclosure-summary-text">${escapeHtml(displayThinking.slice(0, 110).replace(/\s+/g, " "))}</span>
+                </summary>
+                <div class="disclosure-body" ${isLiveAssistant ? `data-live-autoscroll="1"` : ""}>${escapeHtml(displayThinking)}</div>
+              </details>
+            </div>
+          ` : ""}
+
+          ${tools.length > 0 ? `
+            <div class="disclosure-list">
+              ${tools.map((t, tIdx) => {
+                const tKey = `tool:${msgKey}:${t.id || tIdx}`;
+                const detailBody = [t.input ? `Input:\n${t.input}` : "", t.output ? `Output:\n${t.output}` : ""].filter(Boolean).join("\n\n");
+                const tRunning = t.status === "running";
+                const tError = t.status === "error";
+                return `
+                  <details class="disclosure ${tRunning ? "disclosure-live" : ""}" data-disclosure-key="${escapeHtml(tKey)}" ${state.openDisclosures.has(tKey) ? "open" : ""}>
+                    <summary>
+                      <span class="disclosure-name">
+                        ${tRunning ? `<span class="disclosure-status-dot running"></span>` : tError ? `<span class="disclosure-status-dot error"></span>` : ""}
+                        <span>${escapeHtml(t.name || "tool")}</span>
+                      </span>
+                      <span class="disclosure-summary-text">${escapeHtml(t.summary || "")}</span>
+                    </summary>
+                    ${detailBody ? `<div class="disclosure-body">${escapeHtml(detailBody.slice(0, 6000))}</div>` : ""}
+                  </details>
+                `;
+              }).join("")}
+            </div>
+          ` : ""}
+
+          ${displayText ? `
+            <div class="prose">${renderMarkdown(displayText)}${isLiveAssistant && (live?.phase === "responding" || renderedLiveText) ? `<span class="stream-caret" aria-hidden="true"></span>` : ""}</div>
+          ` : ""}
+        </article>
+      `,
+    });
+  });
+
+  if (pendingActive) {
+    const pText = state.pendingTurn.text;
+    items.push({
+      key: "pending-user",
+      sig: pText,
+      isTurn: true,
+      renderHtml: () => `
+        <article class="turn turn-user turn-pending" data-turn-key="pending-user" data-turn-sig="${escapeHtml(pText)}">
+          <div class="turn-head">
+            <div class="turn-meta">
+              <span class="turn-author">You</span>
+              <span class="turn-pending-badge">Sent</span>
+            </div>
           </div>
-        </div>
-
-        ${displayThinking ? `
-          <div class="disclosure-list">
-            <details class="disclosure disclosure-thinking ${isActivelyThinking ? "disclosure-live" : ""}" data-disclosure-key="${escapeHtml(thinkKey)}" ${thinkOpen ? "open" : ""}>
-              <summary>
-                <span class="disclosure-name">
-                  ${isActivelyThinking ? `<span class="disclosure-status-dot running"></span>` : ""}
-                  <span>${isActivelyThinking ? "Thinking…" : "Thinking"}</span>
-                </span>
-                <span class="disclosure-summary-text">${escapeHtml(displayThinking.slice(0, 110).replace(/\s+/g, " "))}</span>
-              </summary>
-              <div class="disclosure-body" ${isLiveAssistant ? `data-live-autoscroll="1"` : ""}>${escapeHtml(displayThinking)}</div>
-            </details>
-          </div>
-        ` : ""}
-
-        ${tools.length > 0 ? `
-          <div class="disclosure-list">
-            ${tools.map((t, tIdx) => {
-              const tKey = `tool:${msgKey}:${t.id || tIdx}`;
-              const detailBody = [t.input ? `Input:\n${t.input}` : "", t.output ? `Output:\n${t.output}` : ""].filter(Boolean).join("\n\n");
-              const tRunning = t.status === "running";
-              const tError = t.status === "error";
-              return `
-                <details class="disclosure ${tRunning ? "disclosure-live" : ""}" data-disclosure-key="${escapeHtml(tKey)}" ${state.openDisclosures.has(tKey) ? "open" : ""}>
-                  <summary>
-                    <span class="disclosure-name">
-                      ${tRunning ? `<span class="disclosure-status-dot running"></span>` : tError ? `<span class="disclosure-status-dot error"></span>` : ""}
-                      <span>${escapeHtml(t.name || "tool")}</span>
-                    </span>
-                    <span class="disclosure-summary-text">${escapeHtml(t.summary || "")}</span>
-                  </summary>
-                  ${detailBody ? `<div class="disclosure-body">${escapeHtml(detailBody.slice(0, 6000))}</div>` : ""}
-                </details>
-              `;
-            }).join("")}
-          </div>
-        ` : ""}
-
-        ${displayText ? `
-          <div class="prose">${renderMarkdown(displayText)}${isLiveAssistant && (live?.phase === "responding" || renderedLiveText) ? `<span class="stream-caret" aria-hidden="true"></span>` : ""}</div>
-        ` : ""}
-      </article>
-    `;
-  }).join("");
-
-  // Optimistic user turn immediately after Send
-  const pendingUserHtml = pendingActive ? `
-    <article class="turn turn-user turn-pending" data-turn-key="pending-user" data-turn-sig="${escapeHtml(state.pendingTurn.text)}">
-      <div class="turn-head">
-        <div class="turn-meta">
-          <span class="turn-author">You</span>
-          <span class="turn-pending-badge">Sent</span>
-        </div>
-      </div>
-      <div class="prose">${renderMarkdown(state.pendingTurn.text)}</div>
-    </article>
-  ` : "";
+          <div class="prose">${renderMarkdown(pText)}</div>
+        </article>
+      `,
+    });
+  }
 
   // Separate live streaming assistant turn when streaming starts BEFORE the first assistant JSONL record lands
   const needsStandaloneLiveTurn =
@@ -1039,63 +1097,83 @@ function renderStreamContent(detail) {
     !lastIsAssistant &&
     Boolean(live?.thinking || live?.text);
 
-  const standaloneThinkKey = `think:live:${surface.id}`;
-  const standaloneThinkOpen = !state.closedDisclosures.has(standaloneThinkKey);
-  const standaloneLiveHtml = needsStandaloneLiveTurn ? `
-    <article class="turn" data-turn-key="live-assistant" data-turn-sig="${escapeHtml(`${live?.phase || ""}:${(live?.thinking || "").length}:${(live?.text || "").length}:${(live?.text || "").slice(-32)}:${standaloneThinkOpen ? 1 : 0}`)}">
-      <div class="turn-head">
-        <div class="turn-meta">
-          <span class="turn-author">${escapeHtml(provName)}</span>
-          <span class="turn-pending-badge">${escapeHtml(live?.phase === "thinking" ? "Thinking" : live?.phase === "responding" ? "Streaming" : "Live")}</span>
-        </div>
-      </div>
-      ${live?.thinking ? `
-        <div class="disclosure-list">
-          <details class="disclosure disclosure-thinking disclosure-live" data-disclosure-key="${escapeHtml(standaloneThinkKey)}" ${standaloneThinkOpen ? "open" : ""}>
-            <summary>
-              <span class="disclosure-name">
-                <span class="disclosure-status-dot running"></span>
-                <span>Thinking…</span>
-              </span>
-              <span class="disclosure-summary-text">${escapeHtml(live.thinking.slice(0, 110).replace(/\s+/g, " "))}</span>
-            </summary>
-            <div class="disclosure-body" data-live-autoscroll="1">${escapeHtml(live.thinking)}</div>
-          </details>
-        </div>
-      ` : ""}
-      ${live?.text ? `
-        <div class="prose">${renderMarkdown(live.text)}<span class="stream-caret" aria-hidden="true"></span></div>
-      ` : ""}
-    </article>
-  ` : "";
+  if (needsStandaloneLiveTurn) {
+    const standaloneThinkKey = `think:live:${surface.id}`;
+    const standaloneThinkOpen = !state.closedDisclosures.has(standaloneThinkKey);
+    const liveSig = `${live?.phase || ""}:${(live?.thinking || "").length}:${(live?.text || "").length}:${(live?.text || "").slice(-32)}:${standaloneThinkOpen ? 1 : 0}`;
+    items.push({
+      key: "live-assistant",
+      sig: liveSig,
+      isTurn: true,
+      renderHtml: () => `
+        <article class="turn" data-turn-key="live-assistant" data-turn-sig="${escapeHtml(liveSig)}">
+          <div class="turn-head">
+            <div class="turn-meta">
+              <span class="turn-author">${escapeHtml(provName)}</span>
+              <span class="turn-pending-badge">${escapeHtml(live?.phase === "thinking" ? "Thinking" : live?.phase === "responding" ? "Streaming" : "Live")}</span>
+            </div>
+          </div>
+          ${live?.thinking ? `
+            <div class="disclosure-list">
+              <details class="disclosure disclosure-thinking disclosure-live" data-disclosure-key="${escapeHtml(standaloneThinkKey)}" ${standaloneThinkOpen ? "open" : ""}>
+                <summary>
+                  <span class="disclosure-name">
+                    <span class="disclosure-status-dot running"></span>
+                    <span>Thinking…</span>
+                  </span>
+                  <span class="disclosure-summary-text">${escapeHtml(live.thinking.slice(0, 110).replace(/\s+/g, " "))}</span>
+                </summary>
+                <div class="disclosure-body" data-live-autoscroll="1">${escapeHtml(live.thinking)}</div>
+              </details>
+            </div>
+          ` : ""}
+          ${live?.text ? `
+            <div class="prose">${renderMarkdown(live.text)}<span class="stream-caret" aria-hidden="true"></span></div>
+          ` : ""}
+        </article>
+      `,
+    });
+  }
 
   const hasStructuredLive = renderedLiveThinking || renderedLiveText || needsStandaloneLiveTurn || Boolean(lastIsAssistant && (lastMsg?.thinking || lastMsg?.text));
   const showRawFallbackSnippet = !hasStructuredLive && Boolean(detail.liveProseSnippet);
   const phaseLabel = getLivePhaseLabel(live, provName, pendingActive);
   const phaseDetail = live?.activeTool || live?.statusText || "";
 
-  const liveFooterHtml = (isRunning || pendingActive) ? `
-    <div class="live-status-row ${showRawFallbackSnippet ? "" : "live-status-compact"}" data-stream-part="live-footer" data-turn-sig="${escapeHtml(`${phaseLabel}|${phaseDetail}|${showRawFallbackSnippet ? (detail.liveProseSnippet || "").slice(-120) : ""}`)}">
-      <div class="live-status-head">
-        <span class="live-pulse ${live?.phase === "thinking" ? "thinking" : ""}"></span>
-        <span>${escapeHtml(phaseLabel)}</span>
-        ${phaseDetail ? `<span class="live-phase-pill" title="${escapeHtml(phaseDetail)}">${escapeHtml(phaseDetail)}</span>` : ""}
-      </div>
-      ${showRawFallbackSnippet ? `<pre class="live-snippet">${escapeHtml(detail.liveProseSnippet.slice(-900))}</pre>` : ""}
-    </div>
-  ` : "";
-
-  return `
-    <div class="stream-wrap" data-surface-id="${escapeHtml(surface.id)}">
-      ${detail.hasEarlierMessages ? `
-        <div class="load-earlier-row" data-stream-part="load-earlier" data-turn-sig="${escapeHtml(String(detail.totalMessageCount - messages.length))}">
-          <button type="button" class="btn btn-sm" data-load-earlier>Load earlier turns (${detail.totalMessageCount - messages.length} more)</button>
+  if (isRunning || pendingActive) {
+    const footerSig = `${phaseLabel}|${phaseDetail}|${showRawFallbackSnippet ? (detail.liveProseSnippet || "").slice(-120) : ""}`;
+    items.push({
+      key: "live-footer",
+      sig: footerSig,
+      isTurn: false,
+      renderHtml: () => `
+        <div class="live-status-row ${showRawFallbackSnippet ? "" : "live-status-compact"}" data-stream-part="live-footer" data-turn-sig="${escapeHtml(footerSig)}">
+          <div class="live-status-head">
+            <span class="live-pulse ${live?.phase === "thinking" ? "thinking" : ""}"></span>
+            <span>${escapeHtml(phaseLabel)}</span>
+            ${phaseDetail ? `<span class="live-phase-pill" title="${escapeHtml(phaseDetail)}">${escapeHtml(phaseDetail)}</span>` : ""}
+          </div>
+          ${showRawFallbackSnippet ? `<pre class="live-snippet">${escapeHtml(detail.liveProseSnippet.slice(-900))}</pre>` : ""}
         </div>
-      ` : ""}
-      ${turnsHtml}
-      ${pendingUserHtml}
-      ${standaloneLiveHtml}
-      ${liveFooterHtml}
+      `,
+    });
+  }
+
+  return { isEmpty: false, surfaceId: surface.id, emptyHtml: "", items };
+}
+
+function parseSingleElement(html) {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html.trim();
+  return tpl.content.firstElementChild;
+}
+
+function renderStreamContent(detail) {
+  const built = buildStreamItems(detail);
+  if (built.isEmpty) return built.emptyHtml;
+  return `
+    <div class="stream-wrap" data-surface-id="${escapeHtml(built.surfaceId)}">
+      ${built.items.map((it) => it.renderHtml()).join("")}
     </div>
   `;
 }
@@ -1370,9 +1448,14 @@ function renderStageBody(force = false) {
   state.lastStreamSig = sig;
 
   const existingWrap = !isNewSurface ? bodyEl.querySelector(`.stream-wrap[data-surface-id="${CSS.escape(detail.surface.id)}"]`) : null;
+  const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const payloadKB = detail._payloadKB || state.lastDetailPayloadKB || 0;
+  let rebuiltTurns = 0;
+  let skippedTurns = 0;
 
   if (!existingWrap) {
     bodyEl.innerHTML = renderStreamContent(detail);
+    rebuiltTurns = detail.messages?.length || 0;
   } else {
     // Capture scroll state of open disclosure bodies before patching
     const disclosureScrolls = new Map();
@@ -1384,41 +1467,47 @@ function renderStageBody(force = false) {
       }
     });
 
-    const tpl = document.createElement("template");
-    tpl.innerHTML = renderStreamContent(detail);
-    const nextWrap = tpl.content.querySelector(".stream-wrap");
-
-    if (nextWrap) {
+    const built = buildStreamItems(detail);
+    if (built.isEmpty) {
+      bodyEl.innerHTML = built.emptyHtml;
+    } else {
       const oldByKey = new Map();
       for (const child of Array.from(existingWrap.children)) {
         const k = child.dataset.turnKey || child.dataset.streamPart;
         if (k) oldByKey.set(k, child);
       }
 
-      const nextChildren = Array.from(nextWrap.children);
       const keptKeys = new Set();
       let cursor = existingWrap.firstElementChild;
 
-      for (const nextNode of nextChildren) {
-        const key = nextNode.dataset.turnKey || nextNode.dataset.streamPart;
-        if (key) keptKeys.add(key);
-        const oldNode = key ? oldByKey.get(key) : null;
+      for (const item of built.items) {
+        keptKeys.add(item.key);
+        const oldNode = oldByKey.get(item.key);
 
-        if (oldNode && oldNode.dataset.turnSig && oldNode.dataset.turnSig === nextNode.dataset.turnSig) {
-          // Unchanged node — keep intact in place
+        if (oldNode && oldNode.dataset.turnSig && oldNode.dataset.turnSig === item.sig) {
+          // Unchanged turn — skip HTML/markdown rebuild and keep DOM node intact
+          if (item.isTurn) skippedTurns += 1;
           if (oldNode !== cursor) {
             existingWrap.insertBefore(oldNode, cursor);
           } else {
             cursor = cursor.nextElementSibling;
           }
         } else if (oldNode) {
-          // Changed turn (typically the active streaming turn) — replace in place
-          existingWrap.replaceChild(nextNode, oldNode);
-          if (oldNode === cursor) {
-            cursor = nextNode.nextElementSibling;
+          // Changed item (typically the active streaming turn) — rebuild only this element
+          if (item.isTurn) rebuiltTurns += 1;
+          const nextNode = parseSingleElement(item.renderHtml());
+          if (nextNode) {
+            existingWrap.replaceChild(nextNode, oldNode);
+            if (oldNode === cursor) {
+              cursor = nextNode.nextElementSibling;
+            }
           }
         } else {
-          existingWrap.insertBefore(nextNode, cursor);
+          if (item.isTurn) rebuiltTurns += 1;
+          const nextNode = parseSingleElement(item.renderHtml());
+          if (nextNode) {
+            existingWrap.insertBefore(nextNode, cursor);
+          }
         }
       }
 
@@ -1442,10 +1531,17 @@ function renderStageBody(force = false) {
           body.scrollTop = prev.scrollTop;
         }
       });
-    } else {
-      bodyEl.innerHTML = renderStreamContent(detail);
     }
   }
+
+  const renderMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
+  recordStreamRender({
+    renderMs,
+    turnCount: detail.messages?.length || 0,
+    rebuiltTurns,
+    skippedTurns,
+    payloadKB,
+  });
 
   if (state.preserveScrollAnchor && (detail.messages?.length || 0) > state.preserveScrollAnchor.prevMsgCount) {
     const anchor = state.preserveScrollAnchor;
@@ -1643,6 +1739,8 @@ function renderModal() {
     root.innerHTML = renderAgentMessageModal(state);
   } else if (state.modal === "lightbox") {
     root.innerHTML = renderLightboxModal(state.lightboxSrc);
+  } else if (state.modal === "analytics") {
+    root.innerHTML = renderAnalyticsModal(state);
   }
 }
 
@@ -1702,7 +1800,7 @@ async function selectSurface(workspaceId, surfaceId, { switchToDetail = true, ke
     state.surfaceDetail = null;
     state.loadingSurface = true;
     state.streamPinnedToBottom = true;
-    state.messageLimit = 40;
+    state.messageLimit = defaultMessageLimit();
     state.activeDocPath = null;
     state.activeDocContent = null;
     state.gitDiff = null;
@@ -1710,9 +1808,12 @@ async function selectSurface(workspaceId, surfaceId, { switchToDetail = true, ke
     state.modelPopoverOpen = false;
     state.lastStreamSig = "";
     state.lastFeedSig = "";
+    state.lastDetailPayloadKB = 0;
     if (state.pendingTurn && state.pendingTurn.surfaceId !== surfaceId) {
       state.pendingTurn = null;
     }
+    track("feature_use", { feature: "select_surface" });
+    setBreadcrumb("select_surface");
   } else if (switchToDetail && !keepScrollAnchor) {
     state.streamPinnedToBottom = true;
   }
@@ -1756,7 +1857,56 @@ async function selectSurface(workspaceId, surfaceId, { switchToDetail = true, ke
   }
 }
 
+let pendingDetailApply = null;
+let detailApplyTimer = null;
+let detailApplyRaf = 0;
+
+function scheduleSurfaceDetailApply(detail) {
+  if (!detail || detail.surface?.id !== state.selectedSurfaceId) return;
+  if (typeof detail._payloadKB === "number") {
+    state.lastDetailPayloadKB = detail._payloadKB;
+  }
+  const isNewOrSettled =
+    !state.surfaceDetail ||
+    state.surfaceDetail.surface?.id !== detail.surface?.id ||
+    (detail.surface?.state !== "running" && !detail.liveStream?.isStreaming);
+
+  if (isNewOrSettled) {
+    if (detailApplyTimer) {
+      clearTimeout(detailApplyTimer);
+      detailApplyTimer = null;
+    }
+    if (detailApplyRaf) {
+      cancelAnimationFrame(detailApplyRaf);
+      detailApplyRaf = 0;
+    }
+    pendingDetailApply = null;
+    applySurfaceDetail(detail, false);
+    return;
+  }
+
+  pendingDetailApply = detail;
+  if (detailApplyTimer || detailApplyRaf) return;
+  const throttleMs = window.innerWidth < 920 ? 120 : 60;
+  detailApplyTimer = setTimeout(() => {
+    detailApplyTimer = null;
+    detailApplyRaf = requestAnimationFrame(() => {
+      detailApplyRaf = 0;
+      const d = pendingDetailApply;
+      pendingDetailApply = null;
+      if (d && d.surface?.id === state.selectedSurfaceId) {
+        applySurfaceDetail(d, false);
+      }
+    });
+  }, throttleMs);
+}
+
 function applySurfaceDetail(detail, force = false) {
+  const prevMsgCount = state.surfaceDetail?.totalMessageCount ?? state.surfaceDetail?.messages?.length ?? 0;
+  const nextMsgCount = detail?.totalMessageCount ?? detail?.messages?.length ?? 0;
+  if (typeof detail?._payloadKB === "number") {
+    state.lastDetailPayloadKB = detail._payloadKB;
+  }
   state.surfaceDetail = detail;
   state.loadingSurface = false;
   if (detail.surface.kind === "markdown" && state.surfaceMode === "stream") {
@@ -1774,6 +1924,35 @@ function applySurfaceDetail(detail, force = false) {
   renderStageFeed();
   renderStageBody(force);
   renderComposer();
+
+  const stillRunning = detail.surface?.state === "running" || Boolean(detail.liveStream?.isStreaming);
+  if (
+    !state.pendingTurn &&
+    (stillRunning || nextMsgCount > prevMsgCount)
+  ) {
+    markPromptFirstUpdate();
+  } else if (stillRunning && (detail.liveStream?.thinking || detail.liveStream?.text)) {
+    markPromptFirstUpdate();
+  }
+  if (!stillRunning && !state.pendingTurn) {
+    markPromptDone();
+  }
+}
+
+async function loadAnalytics(hours = state.analytics.hours) {
+  state.analytics.hours = hours;
+  state.analytics.loading = true;
+  state.analytics.error = "";
+  if (state.modal === "analytics") renderModal();
+  try {
+    const summary = await apiGet(`/api/telemetry/summary?hours=${encodeURIComponent(hours)}`);
+    state.analytics.summary = summary;
+  } catch (err) {
+    state.analytics.error = err.message || "Failed to load analytics";
+  } finally {
+    state.analytics.loading = false;
+    if (state.modal === "analytics") renderModal();
+  }
 }
 
 async function loadSlashCommands(agentKind, cwd) {
@@ -1923,6 +2102,11 @@ async function sendComposer() {
   const prevAttachments = [...state.attachments];
   const isHookMode = state.composerMode === "hook";
   const detailMsgs = state.surfaceDetail?.messages || [];
+  const traceId = startPromptTrace({
+    agentKind: surface.agentKind,
+    mode: state.composerMode,
+    turnCount: detailMsgs.length,
+  });
 
   // Instant optimistic UI: clear composer & show user turn + live streaming indicator immediately (<16ms)
   state.sending = true;
@@ -1958,6 +2142,7 @@ async function sendComposer() {
         text: fullText,
         deliveryMode: "hook",
       });
+      markPromptAck(traceId, true);
       toast("Sent to agent inbox");
     } else {
       await apiAction("send_prompt", {
@@ -1966,11 +2151,18 @@ async function sendComposer() {
         text: fullText,
         submit: true,
       });
+      markPromptAck(traceId, true);
     }
     socket?.refresh();
-    // Follow-up fast sync so the streamed thinking/response appears immediately even if WS is waking up
-    setTimeout(() => syncActiveSurface(), 350);
+    // Follow-up fast sync only if WS hasn't pushed since this prompt was sent
+    const sentAt = state.pendingTurn?.sentAt || Date.now();
+    setTimeout(() => {
+      if (state.lastWsSurfacePushAt < sentAt) {
+        syncActiveSurface();
+      }
+    }, 450);
   } catch (err) {
+    markPromptAck(traceId, false, err?.message || "Failed to send");
     // Clean optimistic rollback on error
     state.pendingTurn = null;
     if (!state.composerText) {
@@ -2158,6 +2350,7 @@ function setupEvents() {
       return;
     }
     if (target.closest("[data-refresh-all]")) {
+      track("feature_use", { feature: "manual_refresh" });
       socket?.refresh();
       if (state.navTab === "inbox") loadInboxData();
       if (state.navTab === "vault") loadVault();
@@ -2229,6 +2422,8 @@ function setupEvents() {
     if (modeBtn) {
       state.surfaceMode = modeBtn.dataset.surfaceMode;
       if (state.selectedSurfaceId) state.userChosenModeForSurface.add(state.selectedSurfaceId);
+      track("feature_use", { feature: "switch_mode", mode: state.surfaceMode });
+      setBreadcrumb("switch_mode");
       saveNavSession();
       renderStageHeader();
       renderStageBody(true);
@@ -2252,9 +2447,46 @@ function setupEvents() {
         loadInspectorData(state.selectedWorkspaceId);
       } else if (m === "agent-msg") {
         state.agentMsgDraft = { targetKey: "", deliveryMode: "hook", replyToMessageId: "", replySender: "", text: "" };
+      } else if (m === "analytics") {
+        state.modal = m;
+        renderModal();
+        loadAnalytics(state.analytics.hours);
+        return;
       }
       state.modal = m;
       renderModal();
+      return;
+    }
+
+    // Analytics Modal Controls
+    const anHoursBtn = target.closest("[data-analytics-hours]");
+    if (anHoursBtn) {
+      const h = Number(anHoursBtn.dataset.analyticsHours) || 24;
+      loadAnalytics(h);
+      return;
+    }
+    if (target.closest("[data-analytics-refresh]")) {
+      loadAnalytics(state.analytics.hours);
+      return;
+    }
+    if (target.closest("[data-analytics-copy]")) {
+      if (state.analytics.summary) {
+        copyText(JSON.stringify(state.analytics.summary, null, 2), "Analytics report copied");
+      }
+      return;
+    }
+    if (target.closest("[data-analytics-clear]")) {
+      fetch("/api/telemetry/clear", {
+        method: "POST",
+        headers: { "X-Orbit-Request": "1", ...(localStorage.getItem("orbit_auth_token") ? { "X-Orbit-Token": localStorage.getItem("orbit_auth_token") } : {}) },
+        credentials: "same-origin",
+      })
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          toast("Telemetry log cleared");
+          loadAnalytics(state.analytics.hours);
+        })
+        .catch((err) => toast(err.message || "Clear failed", true));
       return;
     }
 
@@ -2276,6 +2508,7 @@ function setupEvents() {
 
     // Stream actions
     if (target.closest("[data-scroll-bottom]")) {
+      track("scroll_ux", { action: "jump_to_latest" });
       state.streamPinnedToBottom = true;
       scrollStreamToBottom({ smooth: true });
       return;
@@ -2286,6 +2519,8 @@ function setupEvents() {
       const wsId = state.selectedWorkspaceId;
       const surfId = state.selectedSurfaceId;
       if (!wsId || !surfId) return;
+      track("scroll_ux", { action: "load_earlier" });
+      setBreadcrumb("load_earlier");
       const bodyEl = document.getElementById("stage-body");
       const prevScrollHeight = bodyEl ? bodyEl.scrollHeight : 0;
       const prevScrollTop = bodyEl ? bodyEl.scrollTop : 0;
@@ -2379,6 +2614,7 @@ function setupEvents() {
     // Feed Actions
     const permBtn = target.closest("[data-feed-perm]");
     if (permBtn) {
+      track("feature_use", { feature: "feed_action" });
       await withButtonBusy(permBtn, async () => {
         try {
           await apiAction("feed_permission_reply", {
@@ -3246,17 +3482,27 @@ function setupEvents() {
     );
 
     if (typeof ResizeObserver !== "undefined") {
+      let roRaf = 0;
+      let lastObservedBodyH = stageBodyEl.clientHeight;
       const ro = new ResizeObserver(() => {
-        if (
-          state.navTab === "sessions" &&
-          state.surfaceMode === "stream" &&
-          state.streamPinnedToBottom &&
-          stageBodyEl.clientHeight > 0
-        ) {
-          scrollStreamToBottom();
-        } else {
-          updateScrollToBottomBtn();
-        }
+        if (roRaf) return;
+        roRaf = requestAnimationFrame(() => {
+          roRaf = 0;
+          const h = stageBodyEl.clientHeight;
+          const resized = Math.abs(h - lastObservedBodyH) >= 2;
+          lastObservedBodyH = h;
+          if (
+            resized &&
+            state.navTab === "sessions" &&
+            state.surfaceMode === "stream" &&
+            state.streamPinnedToBottom &&
+            h > 0
+          ) {
+            scrollStreamToBottom();
+          } else {
+            updateScrollToBottomBtn();
+          }
+        });
       });
       ro.observe(stageBodyEl);
     }
@@ -3273,24 +3519,37 @@ function setupEvents() {
     );
   }
 
-  // Mobile iOS keyboard viewport height sync
+  // Mobile iOS keyboard viewport height sync (resize-only, rAF-throttled to avoid Safari scroll loops)
   if (window.visualViewport) {
+    let viewportRaf = 0;
+    let lastAppliedViewportH = -1;
     const syncViewport = () => {
-      const app = document.getElementById("app");
-      if (app && window.innerWidth < 920) {
-        app.style.height = `${window.visualViewport.height}px`;
-        if (window.visualViewport.offsetTop > 0) {
-          window.scrollTo(0, 0);
+      if (viewportRaf) return;
+      viewportRaf = requestAnimationFrame(() => {
+        viewportRaf = 0;
+        const app = document.getElementById("app");
+        let heightChanged = false;
+        if (app && window.innerWidth < 920) {
+          const nextH = Math.round(window.visualViewport.height);
+          if (Math.abs(nextH - lastAppliedViewportH) >= 2) {
+            lastAppliedViewportH = nextH;
+            app.style.height = `${nextH}px`;
+            heightChanged = true;
+          }
+          if (window.visualViewport.offsetTop > 0) {
+            window.scrollTo(0, 0);
+          }
+        } else if (app && lastAppliedViewportH !== -1) {
+          lastAppliedViewportH = -1;
+          app.style.height = "";
+          heightChanged = true;
         }
-      } else if (app) {
-        app.style.height = "";
-      }
-      if (state.streamPinnedToBottom && state.surfaceMode === "stream" && state.navTab === "sessions") {
-        scrollStreamToBottom();
-      }
+        if (heightChanged && state.streamPinnedToBottom && state.surfaceMode === "stream" && state.navTab === "sessions") {
+          scrollStreamToBottom();
+        }
+      });
     };
     window.visualViewport.addEventListener("resize", syncViewport);
-    window.visualViewport.addEventListener("scroll", syncViewport);
     window.addEventListener("resize", syncViewport);
   }
 }
@@ -3305,6 +3564,7 @@ function findWorkspaceIdForSurface(surfaceId) {
 // ==================== BOOT ====================
 
 async function boot() {
+  initTelemetry();
   mountShell();
   setupEvents();
   renderAll(true);
@@ -3327,7 +3587,10 @@ async function boot() {
       } else if (msg.type === "surface_detail" && msg.data) {
         if (msg.data.surface?.id === state.selectedSurfaceId) {
           state.lastWsSurfacePushAt = Date.now();
-          applySurfaceDetail(msg.data, false);
+          if (typeof msg._payloadKB === "number") {
+            msg.data._payloadKB = msg._payloadKB;
+          }
+          scheduleSurfaceDetailApply(msg.data);
         }
       }
     },
@@ -3338,6 +3601,9 @@ async function boot() {
       if (connected && state.selectedWorkspaceId && state.selectedSurfaceId) {
         syncActiveSurface();
       }
+    },
+    (lifecycleState, meta) => {
+      track("ws_lifecycle", { state: lifecycleState, ...(meta || {}) });
     }
   );
   socket.connect();
@@ -3355,6 +3621,7 @@ async function boot() {
     const staleWs = Date.now() - state.lastWsSurfacePushAt > 2500;
     if (!state.wsConnected || (isActiveTurn && staleWs)) {
       fallbackSyncInFlight = true;
+      track("ws_lifecycle", { state: "fallback_sync", wsConnected: state.wsConnected });
       try {
         await syncActiveSurface();
       } finally {
@@ -3391,6 +3658,7 @@ async function boot() {
     loadProviders(),
     apiGet("/api/dashboard").then((snap) => applyDashboard(snap)).catch(() => {}),
   ]);
+  track("app_boot", { bootMs: Math.round(Date.now() - state.bootedAt) });
 }
 
 boot();

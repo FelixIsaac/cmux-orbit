@@ -412,6 +412,64 @@ if (subcmd === "doctor") {
   process.exit(0);
 }
 
+if (subcmd === "telemetry") {
+  const { clearTelemetry, getTelemetryFilePath, getTelemetrySummary } = await import("../src/server/telemetryStore");
+  const hoursIdx = args.indexOf("--hours");
+  const hours = hoursIdx !== -1 && args[hoursIdx + 1] ? Number(args[hoursIdx + 1]) || 24 : 24;
+  if (args.includes("--clear")) {
+    clearTelemetry();
+    console.log(`✓ Cleared telemetry log: ${getTelemetryFilePath()}`);
+    process.exit(0);
+  }
+  const summary = getTelemetrySummary(hours);
+  if (args.includes("--json")) {
+    console.log(JSON.stringify(summary, null, 2));
+    process.exit(0);
+  }
+  const fmtLat = (s: { count: number; p50: number; p95: number; max: number }, unit = "ms") =>
+    s.count > 0 ? `p50=${s.p50}${unit}  p95=${s.p95}${unit}  max=${s.max}${unit} (n=${s.count})` : "no samples";
+  console.log(`✦ cmux-orbit App Analytics & Health (last ${summary.windowHours}h)`);
+  console.log(`  Log File        : ${getTelemetryFilePath()}`);
+  console.log(`  Sessions / Evts : ${summary.uniqueSessions} sessions · ${summary.totalEvents} events`);
+  const devStr = Object.entries(summary.devices)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(", ");
+  console.log(`  Devices         : ${devStr || "none"}`);
+  console.log(`\n[Reliability]`);
+  console.log(`  Possible Crashes: ${summary.crashes.count}`);
+  console.log(`  JS Errors       : ${summary.errors.count}`);
+  console.log(`  WS Connects     : ${summary.ws.connects} open · ${summary.ws.disconnects} close · ${summary.ws.reconnects} reconnect · ${summary.ws.fallbackSyncs} fallback`);
+  console.log(`\n[Latencies & Rendering]`);
+  console.log(`  Send -> Ack     : ${fmtLat(summary.latencies.sendToAckMs)}`);
+  console.log(`  Send -> Live    : ${fmtLat(summary.latencies.sendToFirstUpdateMs)}`);
+  console.log(`  Send -> Done    : ${fmtLat(summary.latencies.sendToDoneMs)}`);
+  console.log(`  Stream Render   : ${fmtLat(summary.latencies.streamRenderMs)}`);
+  console.log(`  Frame Stalls    : ${fmtLat(summary.latencies.frameStallMs)}`);
+  console.log(`  Payload Size    : ${fmtLat(summary.latencies.payloadKB, " KB")}`);
+  console.log(`\n[Workflows]`);
+  console.log(
+    `  Prompts Sent    : ${summary.workflows.promptsSent} (${summary.workflows.promptsFailed} failed) · Switches=${summary.workflows.surfaceSwitches} · Mode=${summary.workflows.modeSwitches} · Feed=${summary.workflows.feedActions}`
+  );
+  console.log(
+    `  Scroll Actions  : LoadEarlier=${summary.workflows.loadEarlier} · JumpToLatest=${summary.workflows.jumpToLatest} · ManualRefresh=${summary.workflows.manualRefreshes}`
+  );
+  if (summary.crashes.recent.length > 0) {
+    console.log(`\n[Recent Possible Crashes]`);
+    for (const c of summary.crashes.recent.slice(0, 5)) {
+      console.log(
+        `  - ${new Date(c.ts).toISOString()} [${c.device || "?"} ${c.viewport || ""}] action=${c.data.lastAction || "?"} turns=${c.data.lastTurnCount ?? "?"} kb=${c.data.lastPayloadKB ?? "?"} renderMs=${c.data.lastRenderMs ?? "?"}`
+      );
+    }
+  }
+  if (summary.errors.top.length > 0) {
+    console.log(`\n[Top JS Errors]`);
+    for (const e of summary.errors.top.slice(0, 5)) {
+      console.log(`  - (${e.count}x) ${e.message}`);
+    }
+  }
+  process.exit(0);
+}
+
 if (subcmd === "clean-media") {
   if (!existsSync(MEDIA_DIR)) {
     console.log("No media directory found.");

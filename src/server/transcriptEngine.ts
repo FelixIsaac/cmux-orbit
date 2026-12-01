@@ -387,6 +387,16 @@ function readTailLines(filePath: string, maxBytes = 1536 * 1024): string[] {
   }
 }
 
+function truncateToolInput(val: unknown, max = 800): string {
+  if (typeof val === "string") return val.slice(0, max);
+  if (val === undefined || val === null) return "";
+  try {
+    return (JSON.stringify(val) || "").slice(0, max);
+  } catch {
+    return String(val).slice(0, max);
+  }
+}
+
 function summarizeToolInput(name: string, input: any): string {
   if (!input) return name;
   if (typeof input === "string") {
@@ -739,7 +749,7 @@ export function parseTranscriptFile(
             id: call.id || `grok-tc-${idx}`,
             name: call.name || "tool",
             summary: summarizeToolInput(call.name || "tool", call.arguments),
-            input: typeof call.arguments === "string" ? call.arguments.slice(0, 800) : JSON.stringify(call.arguments),
+            input: truncateToolInput(call.arguments, 800),
             status: "running",
           };
           toolCallMap.set(tc.id, tc);
@@ -883,7 +893,7 @@ export function parseTranscriptFile(
           id: pl.call_id || pl.id || `codex-tc-${idx}`,
           name,
           summary: summarizeToolInput(name, args),
-          input: typeof args === "string" ? args.slice(0, 800) : JSON.stringify(args),
+          input: truncateToolInput(args, 800),
           status: "running",
         };
         toolCallMap.set(tc.id, tc);
@@ -930,7 +940,7 @@ export function parseTranscriptFile(
                 id: b.id || `pi-tc-${idx}`,
                 name: b.name || "tool",
                 summary: summarizeToolInput(b.name || "tool", b.arguments),
-                input: JSON.stringify(b.arguments),
+                input: truncateToolInput(b.arguments, 800),
                 status: "running",
               };
               toolCallMap.set(tc.id, tc);

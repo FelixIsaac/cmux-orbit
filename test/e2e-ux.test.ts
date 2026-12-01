@@ -1,4 +1,7 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { getOrCreateOrbitAuthToken, mintPairingCode, startOrbitServer } from "../src/server/index";
 import { resetStateCachesForTests } from "../src/server/stateAggregator";
 import { clearTranscriptCacheForTests } from "../src/server/transcriptEngine";
@@ -12,6 +15,9 @@ const chromiumPath = findChromiumExecutable();
 describe("cmux-orbit E2E application workflows & UX", () => {
   let prevSocketEnv: string | undefined;
   let prevRequireAuth: string | undefined;
+  let prevTelemetryEnv: string | undefined;
+  let telemetryTempDir = "";
+  let telemetryFile = "";
   let mockCmux: ReturnType<typeof createMockCmuxServer>;
   let orbit: ReturnType<typeof startOrbitServer>;
   let baseUrl = "";
@@ -21,6 +27,11 @@ describe("cmux-orbit E2E application workflows & UX", () => {
   beforeAll(async () => {
     prevSocketEnv = process.env.CMUX_SOCKET_PATH;
     prevRequireAuth = process.env.ORBIT_REQUIRE_AUTH;
+    prevTelemetryEnv = process.env.ORBIT_TELEMETRY_FILE;
+
+    telemetryTempDir = mkdtempSync(join(tmpdir(), "orbit-e2e-telem-"));
+    telemetryFile = join(telemetryTempDir, "telemetry.jsonl");
+    process.env.ORBIT_TELEMETRY_FILE = telemetryFile;
 
     resetStateCachesForTests();
     clearTranscriptCacheForTests();
@@ -54,6 +65,13 @@ describe("cmux-orbit E2E application workflows & UX", () => {
 
     if (prevRequireAuth === undefined) delete process.env.ORBIT_REQUIRE_AUTH;
     else process.env.ORBIT_REQUIRE_AUTH = prevRequireAuth;
+
+    if (prevTelemetryEnv === undefined) delete process.env.ORBIT_TELEMETRY_FILE;
+    else process.env.ORBIT_TELEMETRY_FILE = prevTelemetryEnv;
+
+    try {
+      rmSync(telemetryTempDir, { recursive: true, force: true });
+    } catch {}
 
     resetStateCachesForTests();
     clearTranscriptCacheForTests();
@@ -541,5 +559,82 @@ describe("cmux-orbit E2E application workflows & UX", () => {
         await page.close();
       }
     }, 15_000);
+
+    test("Crash breadcrumb detection, lazy turn diffing telemetry, prompt privacy, and Analytics modal", async () => {
+      await fetch(`${baseUrl}/api/telemetry/clear`, {
+        method: "POST",
+        headers: { "X-Orbit-Token": authToken, Origin: baseUrl },
+      });
+
+      const page = await browser!.newPage({
+        width: 1280,
+        height: 800,
+        cookies: [{ name: "orbit_auth", value: authToken, url: baseUrl }],
+      });
+      try {
+        // Seed an unclean previous session in localStorage on a non-app static URL so navigation does not flip cleanExit
+        await page.goto(`${baseUrl}/manifest.json`);
+        await page.evaluate(`localStorage.setItem("orbit_telemetry_session", JSON.stringify({
+          sessionId: "prior-crashed-sess",
+          device: "ios-safari",
+          viewport: "390x844",
+          lastAliveAt: Date.now() - 12000,
+          lastAction: "streaming_first_update",
+          lastTurnCount: 34,
+          lastPayloadKB: 188,
+          lastRenderMs: 22,
+          cleanExit: false
+        }))`);
+
+        await page.goto(baseUrl + "/");
+        await page.waitFor(`Boolean(document.querySelector(".conn-dot.live"))`);
+        await page.waitFor(`document.querySelectorAll(".turn").length >= 10`);
+
+        // Send a prompt with a distinct sentinel that MUST NOT appear in telemetry.jsonl
+        const secretPrompt = "PRIVATE_E2E_PROMPT_SENTINEL_991";
+        await page.type("#composer-input", secretPrompt);
+        await page.pressEnter("#composer-input");
+        mockCmux.appendTranscriptMessage(mockCmux.surfLongId, { role: "user", text: secretPrompt });
+        mockCmux.appendTranscriptMessage(mockCmux.surfLongId, {
+          role: "assistant",
+          text: "E2E verified live telemetry reply.",
+        });
+        mockCmux.setSurfaceState(mockCmux.surfLongId, "idle");
+
+        await page.waitFor(`document.body.innerText.includes("E2E verified live telemetry reply.")`, 8000);
+
+        // Hide tab to flush batched telemetry immediately
+        await page.evaluate(`window.dispatchEvent(new Event("pagehide"))`);
+        await page.waitForTimeout(250);
+
+        const sumRes = await fetch(`${baseUrl}/api/telemetry/summary?hours=24`, {
+          headers: { "X-Orbit-Token": authToken },
+        });
+        expect(sumRes.status).toBe(200);
+        const summary = ((await sumRes.json()) as any).data;
+        expect(summary.crashes.count).toBeGreaterThanOrEqual(1);
+        expect(summary.workflows.promptsSent).toBeGreaterThanOrEqual(1);
+        expect(summary.latencies.streamRenderMs.count).toBeGreaterThanOrEqual(1);
+
+        const rawLog = readFileSync(telemetryFile, "utf8");
+        expect(rawLog).not.toContain(secretPrompt);
+        const renderEvents = rawLog
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l))
+          .filter((e) => e.type === "stream_render");
+        expect(renderEvents.some((e) => (e.data?.skippedTurns || 0) > 0)).toBe(true);
+
+        // Open App Health & Analytics modal in the UI
+        await page.click('[data-open-modal="analytics"]');
+        await page.waitFor(`document.body.innerText.includes("App Health & Analytics")`, 8000);
+        await page.waitFor(`document.body.innerText.includes("Possible Crashes")`, 8000);
+
+        expect(page.consoleErrors).toEqual([]);
+        expect(page.pageErrors).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    }, 20_000);
   }
 });
